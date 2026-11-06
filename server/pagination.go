@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -25,6 +26,12 @@ func getPaginationParams(r *http.Request) (first, last int, err error) {
 	if pageNumber < 1 || pageSize < 1 || pageSize > maxPageSize {
 		return 0, 0, errors.New("invalid number given for pagenumber or pagesize")
 	}
+
+	// Cap the page number so the arithmetic below cannot overflow: unchecked,
+	// a huge pageNumber wraps (pageNumber-1)*pageSize around to a small or
+	// zero offset and serves an early page for a request far past the end.
+	// Any page at the cap is already past every node, so it is still empty.
+	pageNumber = min(pageNumber, math.MaxInt/maxPageSize)
 
 	first = (pageNumber - 1) * pageSize
 	last = first + pageSize

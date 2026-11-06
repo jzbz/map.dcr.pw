@@ -8,9 +8,12 @@ import (
 )
 
 type Node struct {
-	Services        wire.ServiceFlag
-	LastAttempt     time.Time
-	LastSuccess     time.Time
+	Services    wire.ServiceFlag
+	LastAttempt time.Time
+	LastSuccess time.Time
+	// LastSeen is the last time a peer advertised the node or the node
+	// answered a probe. Nodes not seen within pruneTimeout are dropped.
+	LastSeen        time.Time
 	ProtocolVersion uint32
 	IP              net.IP
 	// Onion is the v3 .onion hostname for nodes reachable only over Tor. It is

@@ -33,8 +33,11 @@
   }
 
   // buildIsLand rasterises the continent polygons into a 720x360 alpha mask and
-  // returns a (lon,lat) -> bool lookup.
+  // returns a (lon,lat) -> bool lookup. The mask depends only on CONTINENTS, so
+  // it is built once and shared by every mount (each resize remounts).
+  let isLandCached = null;
   function buildIsLand() {
+    if (isLandCached) return isLandCached;
     const mW = 720, mH = 360;
     const cv = document.createElement('canvas');
     cv.width = mW; cv.height = mH;
@@ -50,12 +53,13 @@
       mc.fill();
     }
     const data = mc.getImageData(0, 0, mW, mH).data;
-    return function (lon, lat) {
+    isLandCached = function (lon, lat) {
       const mx = Math.floor((lon + 180) / 360 * mW);
       const my = Math.floor((90 - lat) / 180 * mH);
       if (mx < 0 || mx >= mW || my < 0 || my >= mH) return false;
       return data[(my * mW + mx) * 4 + 3] > 128;
     };
+    return isLandCached;
   }
 
   // mount renders nodes into host and wires up zoom/pan. Re-runs on resize; an
@@ -112,9 +116,11 @@
       halo.setAttribute('r', solo ? 10 : 6);
       halo.setAttribute('fill', color);
       halo.setAttribute('opacity', '0');
-      halo.style.transformBox = 'fill-box';
-      halo.style.transformOrigin = 'center';
-      halo.style.animation = 'dcrPing 2.6s ease-out ' + ((i % 14) * 0.18) + 's infinite';
+      // The pulse itself is the .map-halo rule in app.css, where the
+      // reduced-motion media query can switch it off; only the stagger is
+      // per marker.
+      halo.setAttribute('class', 'map-halo');
+      halo.style.animationDelay = ((i % 14) * 0.18) + 's';
       svg.appendChild(halo);
 
       const dot = document.createElementNS(NS, 'circle');

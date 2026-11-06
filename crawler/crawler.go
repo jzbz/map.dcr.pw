@@ -52,6 +52,18 @@ const (
 	// single Tor instance, which cannot build anywhere near maxConcurrentChecks
 	// circuits at once, so onion dials use their own much smaller budget.
 	maxConcurrentOnion = 8
+
+	// pruneTimeout is how long a clearnet node may go without being
+	// advertised by a peer or answering a probe before it is dropped from the
+	// node map. Every entry is dialed each cycle, so dead addresses that the
+	// network has stopped gossiping would otherwise cost a probe forever.
+	pruneTimeout = time.Hour * 24
+
+	// maxNodes caps the node map. Peers choose what they advertise, so without
+	// a ceiling a hostile peer could grow the map, nodes.json and every crawl
+	// cycle without bound. Pruning normally keeps the map far below this; the
+	// cap is a backstop against a flood between prunes.
+	maxNodes = 100_000
 )
 
 type Manager struct {
@@ -159,6 +171,12 @@ func (m *Manager) Start(ctx context.Context, shutdownWg *sync.WaitGroup) {
 		defer ticker.Stop()
 		for {
 			m.checkNodes(ctx)
+			// checkNodes probes every stale node before it returns, so by
+			// now any live node has refreshed its LastSeen. That is not true
+			// when it returned early for shutdown, so skip the prune then.
+			if ctx.Err() == nil {
+				m.pruneNodes()
+			}
 			m.geoIP(ctx)
 			m.rebuildSnapshot()
 
@@ -351,17 +369,50 @@ func (m *Manager) AddAddresses(addrs []net.IP) int {
 	}
 
 	var count int
+	now := time.Now()
 	m.mtx.Lock()
 	for _, c := range candidates {
-		if _, exists := m.nodes[c.key]; exists {
+		if node, exists := m.nodes[c.key]; exists {
+			node.LastSeen = now
 			continue
 		}
-		m.nodes[c.key] = &Node{IP: c.ip}
+		if len(m.nodes) >= maxNodes {
+			// Keep refreshing known nodes, but add no new ones.
+			continue
+		}
+		m.nodes[c.key] = &Node{IP: c.ip, LastSeen: now}
 		count++
 	}
 	m.mtx.Unlock()
 
 	return count
+}
+
+// pruneNodes drops clearnet nodes that no peer has advertised and that have not
+// answered a probe within pruneTimeout. Onion nodes are kept: they are only ever
+// learned from the operator's seeds, so they cannot grow the map, and dropping
+// one would lose it until the next restart.
+func (m *Manager) pruneNodes() {
+	cutoff := time.Now().Add(-pruneTimeout)
+
+	m.mtx.Lock()
+	var pruned int
+	for key, node := range m.nodes {
+		// A good node answered within staleTimeout, so it is never stale
+		// here; checking it anyway keeps goodNodes a subset of nodes, which
+		// rebuildSnapshot relies on.
+		if node.good || node.IsOnion() || !node.LastSeen.Before(cutoff) {
+			continue
+		}
+		delete(m.nodes, key)
+		pruned++
+	}
+	remaining := len(m.nodes)
+	m.mtx.Unlock()
+
+	if pruned > 0 {
+		log.Printf("Pruned %d nodes unseen for %v, %d remain", pruned, pruneTimeout, remaining)
+	}
 }
 
 // target is a single node to probe in a crawl cycle. It is resolved from the
@@ -436,12 +487,17 @@ func (m *Manager) AddOnionAddresses(hosts []string) int {
 	}
 
 	var count int
+	now := time.Now()
 	m.mtx.Lock()
 	for _, c := range candidates {
-		if _, exists := m.nodes[c.host]; exists {
+		if node, exists := m.nodes[c.host]; exists {
+			node.LastSeen = now
 			continue
 		}
-		m.nodes[c.host] = &Node{Onion: c.host}
+		if len(m.nodes) >= maxNodes {
+			continue
+		}
+		m.nodes[c.host] = &Node{Onion: c.host, LastSeen: now}
 		count++
 	}
 	m.mtx.Unlock()
@@ -452,17 +508,27 @@ func (m *Manager) AddOnionAddresses(hosts []string) int {
 // Bad records a failed probe of the node stored under key (its Address).
 func (m *Manager) Bad(key, reason string, err error) {
 	m.mtx.Lock()
-	defer m.mtx.Unlock()
+	removed := m.markBad(key)
+	m.mtx.Unlock()
 
+	// Logged outside the lock so a slow log sink never stalls the crawler.
+	if removed {
+		log.Printf("Removed bad peer, reason: %q, addr %s, err: %v\n", reason, key, err)
+	}
+}
+
+// markBad records the failed attempt and drops the node from the good set,
+// reporting whether it was in it. The caller must hold m.mtx for writing.
+func (m *Manager) markBad(key string) bool {
 	node, ok := m.nodes[key]
 	if !ok {
-		return
+		return false
 	}
 	node.LastAttempt = time.Now()
 
 	// Only nodes currently in the good set need to be removed from it.
 	if !node.good {
-		return
+		return false
 	}
 	node.good = false
 
@@ -470,7 +536,7 @@ func (m *Manager) Bad(key, reason string, err error) {
 		m.goodNodes[i] = m.goodNodes[len(m.goodNodes)-1]
 		m.goodNodes = m.goodNodes[:len(m.goodNodes)-1]
 	}
-	log.Printf("Removed bad peer, reason: %q, addr %s, err: %v\n", reason, key, err)
+	return true
 }
 
 // Good records a successful handshake with the node stored under key (its
@@ -495,6 +561,7 @@ func (m *Manager) Good(key string, p *peer.Peer) {
 	node.UserAgent = p.UserAgent()
 	node.LastSuccess = now
 	node.LastAttempt = now
+	node.LastSeen = now
 
 	// Add to the good set if not already a member.
 	if !node.good {
@@ -696,6 +763,31 @@ func (m *Manager) deserializePeers() error {
 	err = dec.Decode(&nodes)
 	if err != nil {
 		return fmt.Errorf("error reading %s: %w", filePath, err)
+	}
+
+	// Valid JSON can still hold entries the rest of the Manager cannot use: a
+	// top-level null decodes to a nil map, a null value to a nil *Node, and an
+	// entry whose key is not its own address would never be found again.
+	// Drop those rather than panic on them later.
+	if nodes == nil {
+		nodes = make(map[string]*Node)
+	}
+	now := time.Now()
+	var dropped int
+	for key, node := range nodes {
+		if node == nil || node.Address() != key {
+			delete(nodes, key)
+			dropped++
+			continue
+		}
+		// Files written before LastSeen existed lack it; give those nodes a
+		// full pruneTimeout from now rather than pruning them on sight.
+		if node.LastSeen.IsZero() {
+			node.LastSeen = now
+		}
+	}
+	if dropped > 0 {
+		log.Printf("Dropped %d invalid entries from %s", dropped, filePath)
 	}
 
 	l := len(nodes)

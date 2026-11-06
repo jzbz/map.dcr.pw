@@ -26,13 +26,33 @@ func TestIsRoutable(t *testing.T) {
 		{"169.254.10.10", false}, // link-local
 		{"224.0.0.1", false},     // multicast
 
+		// Special-purpose IPv4 blocks, including the edges of each.
+		{"0.1.2.3", false},           // "this network"
+		{"100.63.255.255", true},     // just below shared address space
+		{"100.64.0.7", false},        // shared address space (CGNAT)
+		{"100.127.255.255", false},   // top of shared address space
+		{"100.128.0.0", true},        // just above it
+		{"192.0.0.8", false},         // IETF protocol assignments
+		{"192.0.2.1", false},         // TEST-NET-1
+		{"198.18.0.1", false},        // benchmarking
+		{"198.19.255.255", false},    // top of benchmarking
+		{"198.20.0.0", true},         // just above it
+		{"198.51.100.1", false},      // TEST-NET-2
+		{"203.0.113.1", false},       // TEST-NET-3
+		{"240.0.0.1", false},         // reserved
+		{"255.255.255.255", false},   // broadcast
+		{"::ffff:100.64.0.7", false}, // IPv4-mapped form is still matched
+
 		// Non-routable IPv6.
-		{"::", false},      // unspecified
-		{"::1", false},     // loopback
-		{"fe80::1", false}, // link-local
-		{"fc00::1", false}, // unique local (RFC4193)
-		{"2002::1", false}, // 6to4 (RFC3964)
-		{"ff02::1", false}, // multicast
+		{"::", false},          // unspecified
+		{"::1", false},         // loopback
+		{"fe80::1", false},     // link-local
+		{"fc00::1", false},     // unique local (RFC4193)
+		{"2002::1", false},     // 6to4 (RFC3964)
+		{"2001::1", false},     // Teredo (RFC4380)
+		{"2001:10::1", false},  // ORCHID (RFC4843)
+		{"2001:db8::1", false}, // documentation (RFC3849)
+		{"ff02::1", false},     // multicast
 	}
 
 	for _, tc := range tests {

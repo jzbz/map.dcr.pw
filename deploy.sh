@@ -24,7 +24,7 @@
 #   --testnet         Crawl testnet instead of mainnet.
 #   --no-onion        Disable Tor support (skip building/running arti).
 #   --onion-seed <l>  Comma-separated v3 .onion bootstrap peers to probe.
-#   --go-version <v>  Go toolchain version to install   (default: 1.27.1).
+#   --go-version <v>  Go toolchain version to install   (default: 1.27.3).
 #   --repo <url>      Git repository to deploy.
 #   --listen <addr>   Internal listen address           (default: 127.0.0.1:8111).
 #   -h, --help        Show this help.
@@ -37,16 +37,18 @@ set -euo pipefail
 
 # ---- Configuration --------------------------------------------------------
 
-GO_VERSION="1.27.1"
+GO_VERSION="1.27.3"
 # sha256 of the official go${GO_VERSION} linux tarballs (https://go.dev/dl/).
 # Bump together with GO_VERSION; a --go-version override is not verified.
 GO_PINNED_VERSION="${GO_VERSION}"
-GO_SHA256_AMD64="63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445"
-GO_SHA256_ARM64="3450b45a3f9ee8568792736a5c5e70a1f2e9b36c35a8f74958c03e51d7d92bec"
+GO_SHA256_AMD64="65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40"
+GO_SHA256_ARM64="a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49"
 REPO_URL="https://github.com/jzbz/map.dcr.pw"
 SERVICE_USER="dcrmapper"
 APP_HOME="/opt/dcrmapper"
 APP_DIR="${APP_HOME}/app"
+# The binary lives outside the service account's checkout; see step 7.
+BIN="/usr/local/bin/dcrmapper"
 LISTEN="127.0.0.1:8111"
 DOMAIN=""
 HTTP_ONLY=0
@@ -57,6 +59,13 @@ ONION_SEED=""
 ARTI_SOCKS="127.0.0.1:9150"
 # Where the Rust toolchain used to build arti is kept (out of /root).
 RUST_HOME="/opt/rust"
+# rustup-init release that bootstraps that toolchain, and the sha256 of each
+# architecture's binary (https://static.rust-lang.org/rustup/archive/<version>/
+# <target>/rustup-init.sha256). Bump all three together. Only a fresh install
+# runs it; existing toolchains update through their own rustup.
+RUSTUP_VERSION="1.29.3"
+RUSTUP_SHA256_AMD64="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+RUSTUP_SHA256_ARM64="9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"
 # arti release to build. Pinned so a re-run upgrades existing hosts to it; bump
 # it for each arti security release (minimum Rust: see its rust-version).
 ARTI_VERSION="2.7.0"
@@ -135,9 +144,13 @@ ok "SSH, 80/tcp and 443/tcp allowed"
 # ---- 3. Go toolchain ------------------------------------------------------
 
 case "$(uname -m)" in
-  x86_64|amd64)  GO_ARCH="amd64"; GO_SHA256="$GO_SHA256_AMD64" ;;
-  aarch64|arm64) GO_ARCH="arm64"; GO_SHA256="$GO_SHA256_ARM64" ;;
-  *)             die "unsupported CPU architecture: $(uname -m)" ;;
+  x86_64|amd64)
+    GO_ARCH="amd64"; GO_SHA256="$GO_SHA256_AMD64"
+    RUST_TARGET="x86_64-unknown-linux-gnu"; RUSTUP_SHA256="$RUSTUP_SHA256_AMD64" ;;
+  aarch64|arm64)
+    GO_ARCH="arm64"; GO_SHA256="$GO_SHA256_ARM64"
+    RUST_TARGET="aarch64-unknown-linux-gnu"; RUSTUP_SHA256="$RUSTUP_SHA256_ARM64" ;;
+  *) die "unsupported CPU architecture: $(uname -m)" ;;
 esac
 
 if /usr/local/go/bin/go version 2>/dev/null | grep -q "go${GO_VERSION} "; then
@@ -211,8 +224,18 @@ if [[ $ONION -eq 1 ]]; then
 
     log "Installing Rust toolchain (to build arti)"
     if [[ ! -x "${CARGO_HOME}/bin/cargo" ]]; then
-      curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
-        | sh -s -- -y --profile minimal --no-modify-path
+      # A pinned, checksummed rustup-init rather than sh.rustup.rs piped into a
+      # root shell, so what runs is exactly the release named above. Staged
+      # under RUST_HOME rather than /tmp, which may be mounted noexec.
+      mkdir -p "$RUST_HOME"
+      tmp="$(mktemp -d "${RUST_HOME}/.rustup-init.XXXXXX")"
+      curl --proto '=https' --tlsv1.2 -fsSL -o "${tmp}/rustup-init" \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${RUST_TARGET}/rustup-init"
+      echo "${RUSTUP_SHA256}  ${tmp}/rustup-init" | sha256sum -c --quiet - \
+        || { rm -rf "$tmp"; die "rustup-init ${RUSTUP_VERSION} does not match its pinned sha256"; }
+      chmod +x "${tmp}/rustup-init"
+      "${tmp}/rustup-init" -y --profile minimal --no-modify-path
+      rm -rf "$tmp"
     else
       # New arti releases raise their minimum Rust version.
       "${CARGO_HOME}/bin/rustup" update stable --no-self-update
@@ -302,7 +325,16 @@ else
   chown -R "${SERVICE_USER}:${SERVICE_USER}" "$APP_HOME"
 fi
 
-# Build into a temporary file next to the live binary. It is swapped into place
+# The checkout belongs to the service account, so root never writes into it: the
+# build goes to a root-owned scratch directory and the binary to $BIN. Building
+# into the checkout would let a compromised service account plant a symlink at
+# the output path (the Go linker follows it) or swap the directory for one,
+# aiming root's write at any file on the host. Nor does root execute anything
+# from the checkout while building: CGO_ENABLED=0 keeps cgo's C toolchain out,
+# GOWORK=off ignores a go.work planted above the module, -mod=readonly ignores a
+# planted vendor/, and GOTOOLCHAIN=local stops go.mod from fetching a toolchain.
+#
+# The new binary is installed next to the live one as ${BIN}.new and swapped in
 # atomically in the next step, *after* a successful build — so a broken build
 # can never take down a running service, and the swap has no partial-file window
 # (rename(2) on the same filesystem is atomic).
@@ -311,14 +343,17 @@ fi
 # service user, so Go's VCS stamping would invoke git in a repo git considers
 # "dubiously owned" and fail. We don't need the revision stamped into the binary.
 log "Building dcrmapper"
-( cd "$APP_DIR" && GOTOOLCHAIN=local "$GO" build -buildvcs=false -o "${APP_DIR}/dcrmapper.new" . )
-chown "${SERVICE_USER}:${SERVICE_USER}" "${APP_DIR}/dcrmapper.new"
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+( cd "$APP_DIR" && GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 \
+    "$GO" build -mod=readonly -buildvcs=false -o "${BUILD_DIR}/dcrmapper" . )
+install -m 0755 "${BUILD_DIR}/dcrmapper" "${BIN}.new"
 ok "Build succeeded"
 
 # ---- 8. systemd service ---------------------------------------------------
 
 log "Writing systemd unit"
-EXEC="${APP_DIR}/dcrmapper -listen ${LISTEN} -domain ${COOKIE_DOMAIN}"
+EXEC="${BIN} -listen ${LISTEN} -domain ${COOKIE_DOMAIN}"
 [[ $TESTNET -eq 1 ]] && EXEC="${EXEC} -testnet"
 
 # When onion support is on, point the crawler at arti's SOCKS proxy and make the
@@ -360,12 +395,16 @@ EOF
 # Atomically swap in the new binary, then (re)start. mv is a rename(2) within the
 # same directory, so it replaces the file even while the old binary is executing;
 # the running process keeps the old inode until the restart execs the new one.
-mv -f "${APP_DIR}/dcrmapper.new" "${APP_DIR}/dcrmapper"
+mv -f "${BIN}.new" "$BIN"
 
 systemctl daemon-reload
 systemctl enable dcrmapper >/dev/null 2>&1 || true
 systemctl restart dcrmapper
 ok "dcrmapper service running (network: ${NETWORK})"
+
+# Installs made before the binary moved to $BIN left it in the checkout. Removed
+# as the service account, so root still writes nothing there.
+sudo -u "$SERVICE_USER" rm -f "${APP_DIR}/dcrmapper" "${APP_DIR}/dcrmapper.new"
 
 # ---- 9. Caddy reverse proxy ----------------------------------------------
 

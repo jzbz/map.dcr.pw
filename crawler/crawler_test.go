@@ -2,7 +2,11 @@ package crawler
 
 import (
 	"net"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 )
 
 // newTestManager builds a Manager whose good set is the given nodes and
@@ -138,5 +142,96 @@ func TestSnapshotStableOrder(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("order = %v, want %v", got, want)
 		}
+	}
+}
+
+func TestPruneNodes(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-pruneTimeout - time.Minute)
+	onion := "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion"
+
+	m := &Manager{nodes: map[string]*Node{
+		"1.1.1.1": {IP: net.ParseIP("1.1.1.1"), LastSeen: now}, // recently seen
+		"2.2.2.2": {IP: net.ParseIP("2.2.2.2"), LastSeen: old}, // stale: pruned
+		"3.3.3.3": {IP: net.ParseIP("3.3.3.3"), LastSeen: old, good: true},
+		onion:     {Onion: onion, LastSeen: old}, // onion: never pruned
+	}}
+	m.goodNodes = []string{"3.3.3.3"}
+
+	m.pruneNodes()
+
+	for _, key := range []string{"1.1.1.1", "3.3.3.3", onion} {
+		if _, ok := m.nodes[key]; !ok {
+			t.Errorf("%s was pruned, want kept", key)
+		}
+	}
+	if _, ok := m.nodes["2.2.2.2"]; ok {
+		t.Error("2.2.2.2 was kept, want pruned")
+	}
+}
+
+func TestAddAddressesRefreshesAndCaps(t *testing.T) {
+	m := &Manager{nodes: make(map[string]*Node)}
+	old := time.Now().Add(-time.Hour)
+	m.nodes["1.1.1.1"] = &Node{IP: net.ParseIP("1.1.1.1"), LastSeen: old}
+
+	if added := m.AddAddresses([]net.IP{net.ParseIP("1.1.1.1"), net.ParseIP("2.2.2.2")}); added != 1 {
+		t.Fatalf("added = %d, want 1", added)
+	}
+	if !m.nodes["1.1.1.1"].LastSeen.After(old) {
+		t.Error("re-advertised node's LastSeen was not refreshed")
+	}
+	if m.nodes["2.2.2.2"].LastSeen.IsZero() {
+		t.Error("new node has no LastSeen")
+	}
+
+	// Fill to the cap; further new addresses are refused.
+	for i := len(m.nodes); i < maxNodes; i++ {
+		key := "pad-" + strconv.Itoa(i)
+		m.nodes[key] = &Node{}
+	}
+	if added := m.AddAddresses([]net.IP{net.ParseIP("3.3.3.3")}); added != 0 {
+		t.Errorf("added = %d at the cap, want 0", added)
+	}
+}
+
+func TestDeserializePeersInvalidEntries(t *testing.T) {
+	tests := []struct {
+		name     string
+		contents string
+		want     []string // keys expected to survive
+	}{
+		{"top-level null", `null`, nil},
+		{"null value", `{"198.51.100.1": null, "8.8.8.8": {"IP": "8.8.8.8"}}`, []string{"8.8.8.8"}},
+		{"key not its address", `{"1.1.1.1": {"IP": "8.8.8.8"}, "8.8.4.4": {}}`, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), peersFilename)
+			if err := os.WriteFile(path, []byte(tc.contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			m := &Manager{nodes: make(map[string]*Node), peersFile: path}
+			if err := m.deserializePeers(); err != nil {
+				t.Fatalf("deserializePeers: %v", err)
+			}
+			if m.nodes == nil {
+				t.Fatal("nodes map is nil")
+			}
+			if len(m.nodes) != len(tc.want) {
+				t.Fatalf("got %d nodes, want %d", len(m.nodes), len(tc.want))
+			}
+			for _, key := range tc.want {
+				node, ok := m.nodes[key]
+				if !ok {
+					t.Fatalf("%s missing", key)
+				}
+				if node.LastSeen.IsZero() {
+					t.Errorf("%s: LastSeen not backfilled", key)
+				}
+			}
+			// The crawler must be able to use the result without panicking.
+			m.AddAddresses([]net.IP{net.ParseIP("9.9.9.9")})
+		})
 	}
 }

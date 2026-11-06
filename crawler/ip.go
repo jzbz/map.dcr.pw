@@ -2,35 +2,33 @@ package crawler
 
 import "net"
 
-var (
-	// rfc1918Nets specifies the IPv4 private address blocks as defined by
-	// RFC1918 (10.0.0.0/8, 172.16.0.0/12, and 192.168.0.0/16).
-	rfc1918Nets = []net.IPNet{
-		ipNet("10.0.0.0", 8, 32),
-		ipNet("172.16.0.0", 12, 32),
-		ipNet("192.168.0.0", 16, 32),
-	}
+// unroutableNets lists the special-purpose blocks a crawlable node can never
+// legitimately live in. Peers choose what they advertise, so an address in one
+// of these would point the crawler at shared, private or reserved space — the
+// operator's own network included — and publish any host there that answers.
+// Loopback, link-local, multicast and the unspecified address are rejected
+// separately by the net.IP predicates in isRoutable.
+var unroutableNets = []net.IPNet{
+	// IPv4.
+	ipNet("0.0.0.0", 8, 32),       // "this network" (RFC 791); Linux treats it as local
+	ipNet("10.0.0.0", 8, 32),      // private (RFC 1918)
+	ipNet("100.64.0.0", 10, 32),   // shared address space, carrier NAT (RFC 6598)
+	ipNet("172.16.0.0", 12, 32),   // private (RFC 1918)
+	ipNet("192.0.0.0", 24, 32),    // IETF protocol assignments (RFC 6890)
+	ipNet("192.0.2.0", 24, 32),    // TEST-NET-1 documentation (RFC 5737)
+	ipNet("192.168.0.0", 16, 32),  // private (RFC 1918)
+	ipNet("198.18.0.0", 15, 32),   // benchmarking (RFC 2544)
+	ipNet("198.51.100.0", 24, 32), // TEST-NET-2 documentation (RFC 5737)
+	ipNet("203.0.113.0", 24, 32),  // TEST-NET-3 documentation (RFC 5737)
+	ipNet("240.0.0.0", 4, 32),     // reserved, including broadcast (RFC 1112)
 
-	// rfc3964Net specifies the IPv6 to IPv4 encapsulation address block as
-	// defined by RFC3964 (2002::/16).
-	rfc3964Net = ipNet("2002::", 16, 128)
-
-	// rfc4380Net specifies the IPv6 teredo tunneling over UDP address block
-	// as defined by RFC4380 (2001::/32).
-	rfc4380Net = ipNet("2001::", 32, 128)
-
-	// rfc4843Net specifies the IPv6 ORCHID address block as defined by
-	// RFC4843 (2001:10::/28).
-	rfc4843Net = ipNet("2001:10::", 28, 128)
-
-	// rfc4862Net specifies the IPv6 stateless address autoconfiguration
-	// address block as defined by RFC4862 (FE80::/64).
-	rfc4862Net = ipNet("FE80::", 64, 128)
-
-	// rfc4193Net specifies the IPv6 unique local address block as defined
-	// by RFC4193 (FC00::/7).
-	rfc4193Net = ipNet("FC00::", 7, 128)
-)
+	// IPv6.
+	ipNet("2001::", 32, 128),     // Teredo tunneling (RFC 4380)
+	ipNet("2001:10::", 28, 128),  // ORCHID (RFC 4843)
+	ipNet("2001:db8::", 32, 128), // documentation (RFC 3849)
+	ipNet("2002::", 16, 128),     // 6to4 (RFC 3964)
+	ipNet("fc00::", 7, 128),      // unique local (RFC 4193)
+}
 
 // ipNet returns a net.IPNet struct given the passed IP address string, number
 // of one bits to include at the start of the mask, and the total number of bits
@@ -48,17 +46,10 @@ func isRoutable(addr net.IP) bool {
 		return false
 	}
 
-	for _, n := range rfc1918Nets {
+	for _, n := range unroutableNets {
 		if n.Contains(addr) {
 			return false
 		}
-	}
-	if rfc3964Net.Contains(addr) ||
-		rfc4380Net.Contains(addr) ||
-		rfc4843Net.Contains(addr) ||
-		rfc4862Net.Contains(addr) ||
-		rfc4193Net.Contains(addr) {
-		return false
 	}
 
 	return true

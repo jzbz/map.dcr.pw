@@ -86,10 +86,15 @@
         nextBtn.disabled = pageNumber >= totalPages;
     }
 
+    // Each request takes a sequence number and only the newest may update the
+    // view, so a slow reply for an earlier page cannot overwrite a later one.
+    let loadSeq = 0;
     function load() {
+        const seq = ++loadSeq;
         fetch(`/nodes?pageNumber=${pageNumber}&pageSize=${pageSize}`)
             .then((res) => res.json())
             .then((payload) => {
+                if (seq !== loadSeq) return;
                 totalCount = payload.count;
                 render(payload.data);
                 updateControls();
@@ -99,8 +104,9 @@
     prevBtn.addEventListener('click', () => { if (pageNumber > 1) { pageNumber--; load(); } });
     nextBtn.addEventListener('click', () => { pageNumber++; load(); });
 
+    // The first page is rendered server-side from the same snapshot /nodes
+    // serves, so there is nothing to fetch until the visitor pages.
     updateControls();
-    load();
 </script>
 
 {{ template "footer" . }}

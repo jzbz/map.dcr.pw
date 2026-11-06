@@ -17,16 +17,16 @@ import (
 var shutdownRequestChannel = make(chan struct{})
 
 // shutdownSignaled is closed whenever shutdown is invoked through an interrupt
-// signal or from an JSON-RPC stop request.  Any contexts created using
-// withShutdownChannel are cancelled when this is closed.
+// signal or by a subsystem through requestShutdown.  Any contexts created using
+// withShutdownCancel are cancelled when this is closed.
 var shutdownSignaled = make(chan struct{})
 
 // signals defines the signals that are handled to do a clean shutdown.
 var signals = []os.Signal{os.Interrupt, syscall.SIGTERM}
 
 // withShutdownCancel creates a copy of a context that is cancelled whenever
-// shutdown is invoked through an interrupt signal or from an JSON-RPC stop
-// request.
+// shutdown is invoked through an interrupt signal or by a subsystem through
+// requestShutdown.
 func withShutdownCancel(ctx context.Context) context.Context {
 	ctx, cancel := context.WithCancel(ctx)
 	go func() {
@@ -37,7 +37,7 @@ func withShutdownCancel(ctx context.Context) context.Context {
 }
 
 // requestShutdown signals for starting the clean shutdown of the process
-// through an internal component (such as through the JSON-RPC stop request).
+// through an internal component (such as when the HTTP server fails to start).
 func requestShutdown() {
 	shutdownRequestChannel <- struct{}{}
 }

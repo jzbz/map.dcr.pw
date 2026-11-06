@@ -1075,6 +1075,11 @@ svg {
   0% { transform: scale(0.6); opacity: 0.85; }
   80%, 100% { transform: scale(2.6); opacity: 0; }
 }
+.map-halo {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: dcrPing 2.6s ease-out infinite;
+}
 .map-tip {
   position: absolute;
   z-index: 5;
@@ -1352,6 +1357,7 @@ svg {
   .glow,
   .live-dot::before,
   .live-dot::after,
+  .map-halo,
   .table tbody tr,
   .stats-view {
     animation: none;

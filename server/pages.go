@@ -1,12 +1,19 @@
 package server
 
 import (
+	"encoding/json"
+	"log"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jzbz/map.dcr.pw/crawler"
 )
 
 const appName = "Decred Mapper"
+
+// jsonContentType matches what gin's c.JSON sends, for pre-encoded bodies.
+const jsonContentType = "application/json; charset=utf-8"
 
 // themeCookieMaxAge is how long the theme preference persists (one year).
 const themeCookieMaxAge = 365 * 24 * 60 * 60
@@ -54,24 +61,56 @@ type mapMarker struct {
 	UA      string  `json:"ua"`
 }
 
+// worldNodesBody is the encoded /world_nodes response for one snapshot, kept
+// so the marker list is built and serialised once per crawl cycle instead of
+// once per homepage view.
+type worldNodesBody struct {
+	src  []*crawler.Node // the snapshot's good slice the body was built from
+	body []byte
+}
+
+var worldNodesCache atomic.Pointer[worldNodesBody]
+
+// sameSnapshot reports whether a and b are the same snapshot slice. Each crawl
+// cycle publishes a freshly allocated, never-modified slice, so the identity of
+// its backing array identifies the snapshot. Holding src in the cache keeps
+// that array alive, so its address cannot be reused by a later snapshot.
+func sameSnapshot(a, b []*crawler.Node) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
 func worldNodes(c *gin.Context) {
 	nodes := amgr.AllGoodNodes()
+	if cached := worldNodesCache.Load(); cached != nil && sameSnapshot(cached.src, nodes) {
+		c.Data(http.StatusOK, jsonContentType, cached.body)
+		return
+	}
+
 	markers := make([]mapMarker, 0, len(nodes))
 	for _, n := range nodes {
 		if n.GeoData == nil {
 			continue
 		}
 		markers = append(markers, mapMarker{
-			IP:      n.IP.String(),
+			IP:      n.Address(),
 			Lat:     n.GeoData.Lat,
 			Lon:     n.GeoData.Lon,
-			V6:      n.IP.To4() == nil,
+			V6:      n.IsV6(),
 			Country: n.GeoData.Country,
 			ASN:     n.GeoData.ASName,
 			UA:      n.UserAgent,
 		})
 	}
-	c.JSON(http.StatusOK, markers)
+	body, err := json.Marshal(markers)
+	if err != nil {
+		log.Printf("Failed to encode world nodes: %v", err)
+		c.Status(http.StatusInternalServerError)
+		return
+	}
+	// Concurrent misses may each build the body; they produce the same bytes,
+	// so whichever store lands last is as good as any other.
+	worldNodesCache.Store(&worldNodesBody{src: nodes, body: body})
+	c.Data(http.StatusOK, jsonContentType, body)
 }
 
 func userAgents(c *gin.Context) {

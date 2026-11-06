@@ -61,7 +61,7 @@ flags:
 | `--testnet` | Crawl testnet instead of mainnet. |
 | `--no-onion` | Disable Tor support (skip building and running arti). |
 | `--onion-seed <list>` | Comma-separated v3 `.onion` bootstrap peers to probe. |
-| `--go-version <v>` | Override the Go toolchain version (default `1.27.1`). |
+| `--go-version <v>` | Override the Go toolchain version (default `1.27.3`). |
 
 To update an existing install, run the latest `deploy.sh` from a root-owned
 clone with the flags of the original install (it rewrites the systemd units and
@@ -120,11 +120,11 @@ dcrmapper targets the Go version in `go.mod` (currently **1.27.x**). Distro
 packages are often older, so install the official toolchain:
 
 ```sh
-GO_VERSION=1.27.1
+GO_VERSION=1.27.3
 curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o /tmp/go.tar.gz
 # sha256 from https://go.dev/dl/ (deploy.sh pins the same sums). Chained so a
 # mismatch leaves the installed Go alone.
-echo '63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445  /tmp/go.tar.gz' | sha256sum -c \
+echo '65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40  /tmp/go.tar.gz' | sha256sum -c \
   && sudo rm -rf /usr/local/go \
   && sudo tar -C /usr/local -xzf /tmp/go.tar.gz
 echo 'export PATH=$PATH:/usr/local/go/bin' | sudo tee /etc/profile.d/go.sh
@@ -133,7 +133,7 @@ go version
 ```
 
 > On `arm64` hosts swap `linux-amd64` for `linux-arm64`, and the sum for
-> `3450b45a3f9ee8568792736a5c5e70a1f2e9b36c35a8f74958c03e51d7d92bec`.
+> `a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49`.
 
 ---
 
@@ -169,14 +169,20 @@ sudo useradd --system --create-home --home-dir /opt/dcrmapper --shell /usr/sbin/
 
 ## 5. Build the application
 
-Clone and compile into the service user's directory:
+Clone into the service user's directory and install the binary to
+`/usr/local/bin`:
 
 ```sh
 sudo git clone https://github.com/jzbz/map.dcr.pw /opt/dcrmapper/app
 # -C instead of cd: /opt/dcrmapper may not be readable by your own user.
-sudo /usr/local/go/bin/go build -C /opt/dcrmapper/app -o /opt/dcrmapper/app/dcrmapper .
+sudo /usr/local/go/bin/go build -C /opt/dcrmapper/app -o /usr/local/bin/dcrmapper .
 sudo chown -R dcrmapper:dcrmapper /opt/dcrmapper
 ```
+
+The binary stays out of the checkout on purpose: once the checkout belongs to
+the service user, a root build that wrote into it could be redirected by that
+account (a symlink at the output path, for one) to overwrite any file on the
+host.
 
 The templates and static assets are **embedded into the binary** at build time
 (`go:embed`), so the compiled `dcrmapper` is self-contained and can run from any
@@ -201,10 +207,18 @@ Install a Rust toolchain and the build dependencies, then compile arti:
 ```sh
 # libssl-dev is required: arti's default native-tls backend links system OpenSSL.
 sudo apt install -y build-essential pkg-config libssl-dev libsqlite3-dev
-# Rust toolchain, kept out of /root so it can be reused on upgrades.
+# Rust toolchain, kept out of /root so it can be reused on upgrades. Bootstrapped
+# from the rustup-init release deploy.sh pins (RUSTUP_VERSION), checked against
+# its sha256 before it runs. This is x86_64; on arm64 use
+# aarch64-unknown-linux-gnu and deploy.sh's RUSTUP_SHA256_ARM64.
 export RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-  | sh -s -- -y --profile minimal --no-modify-path
+mkdir -p /opt/rust
+curl --proto '=https' --tlsv1.2 -fsSL -o /opt/rust/rustup-init \
+  https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /opt/rust/rustup-init' \
+  | sha256sum -c - && chmod +x /opt/rust/rustup-init \
+  && /opt/rust/rustup-init -y --profile minimal --no-modify-path
+rm -f /opt/rust/rustup-init
 # On a 1 GB host, cap the build to one job so it doesn't run out of memory.
 export CARGO_BUILD_JOBS=1
 # Same release deploy.sh pins in ARTI_VERSION.
@@ -275,7 +289,7 @@ Wants=arti.service
 User=dcrmapper
 Group=dcrmapper
 WorkingDirectory=/opt/dcrmapper/app
-ExecStart=/opt/dcrmapper/app/dcrmapper -listen 127.0.0.1:8111 -domain map.example.com -proxy 127.0.0.1:9150
+ExecStart=/usr/local/bin/dcrmapper -listen 127.0.0.1:8111 -domain map.example.com -proxy 127.0.0.1:9150
 Restart=on-failure
 RestartSec=5
 
@@ -363,15 +377,23 @@ With `deploy.sh`, run the update one-liner from the
 hand:
 
 ```sh
-# -buildvcs=false: building as root in a checkout the service user owns would
-# otherwise fail git's "dubious ownership" check. Chained so a failed step
-# leaves the running binary alone.
+# Root builds from a checkout the service user owns, so: the output goes to
+# /usr/local/bin, never into the checkout; CGO_ENABLED=0, GOWORK=off,
+# -mod=readonly and GOTOOLCHAIN=local keep anything planted in or above the
+# checkout from running as root; and -buildvcs=false skips the VCS stamp, which
+# would fail git's "dubious ownership" check. Chained so a failed step leaves
+# the running binary alone.
 sudo -u dcrmapper git -C /opt/dcrmapper/app pull \
-  && sudo env GOTOOLCHAIN=local /usr/local/go/bin/go build -C /opt/dcrmapper/app -buildvcs=false -o /opt/dcrmapper/app/dcrmapper.new . \
-  && sudo chown dcrmapper:dcrmapper /opt/dcrmapper/app/dcrmapper.new \
-  && sudo mv -f /opt/dcrmapper/app/dcrmapper.new /opt/dcrmapper/app/dcrmapper \
+  && sudo env GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 /usr/local/go/bin/go build -C /opt/dcrmapper/app -mod=readonly -buildvcs=false -o /usr/local/bin/dcrmapper.new . \
+  && sudo mv -f /usr/local/bin/dcrmapper.new /usr/local/bin/dcrmapper \
   && sudo systemctl restart dcrmapper
 ```
+
+Installs from before the binary moved to `/usr/local/bin` still have
+`ExecStart=/opt/dcrmapper/app/dcrmapper` in their unit: point it at
+`/usr/local/bin/dcrmapper`, `sudo systemctl daemon-reload`, and delete the old
+binary with `sudo -u dcrmapper rm -f /opt/dcrmapper/app/dcrmapper`. `deploy.sh`
+does all of this itself.
 
 The node cache in `/opt/dcrmapper/.dcrmapper/` persists across restarts, so the
 map repopulates almost instantly after an update. arti is independent and keeps

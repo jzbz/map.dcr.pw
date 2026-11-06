@@ -16,11 +16,14 @@ func TestAssetVersion(t *testing.T) {
 	sum := sha256.Sum256(data)
 	want := hex.EncodeToString(sum[:])[:10]
 
-	if got := assetVersion(fsys, "css/app.css"); got != want {
+	got := assetVersion(fsys, "css/app.css")
+	if got != want {
 		t.Errorf("assetVersion(present) = %q, want %q", got, want)
 	}
-	if len(want) != 10 {
-		t.Errorf("hash length = %d, want 10", len(want))
+	// Checked against the result, not want: want is sliced to 10 above, so
+	// its length would pass whatever assetVersion returned.
+	if len(got) != 10 {
+		t.Errorf("hash length = %d, want 10", len(got))
 	}
 
 	// Missing file and a nil FS both fall back to defaultAssetVersion.

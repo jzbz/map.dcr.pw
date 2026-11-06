@@ -1,8 +1,10 @@
 package server
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 )
 
@@ -23,6 +25,13 @@ func TestGetPaginationParams(t *testing.T) {
 		{"negative page number", "pageNumber=-1&pageSize=10", 0, 0, true},
 		{"non-numeric", "pageNumber=x&pageSize=10", 0, 0, true},
 		{"missing params", "", 0, 0, true},
+
+		// Unchecked, (pageNumber-1)*100 is 25*2^IntSize, which wraps to 0
+		// and would serve the first page. Capped, it lands past the end.
+		{"wrapping page number", "pageNumber=" + strconv.Itoa(1<<(strconv.IntSize-2)+1) + "&pageSize=100",
+			math.MaxInt/maxPageSize*maxPageSize - maxPageSize, math.MaxInt / maxPageSize * maxPageSize, false},
+		{"max int page number", "pageNumber=" + strconv.Itoa(math.MaxInt) + "&pageSize=1",
+			math.MaxInt/maxPageSize - 1, math.MaxInt / maxPageSize, false},
 	}
 
 	for _, tc := range tests {

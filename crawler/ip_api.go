@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -35,6 +36,12 @@ const (
 	// ipapiBatchSize is the maximum number of IPs accepted per ip-api batch
 	// request.
 	ipapiBatchSize = 100
+
+	// maxGeoResponseBytes caps how much of an ip-api response is read. A full
+	// batch of ipapiBatchSize records is a few tens of KiB; the cap only stops
+	// a misbehaving or spoofed responder (the link is plain HTTP) from making
+	// the crawler buffer an unbounded body.
+	maxGeoResponseBytes = 1 << 20
 )
 
 func (m *Manager) geoIP(ctx context.Context) {
@@ -96,9 +103,13 @@ func (m *Manager) lookupBatch(ctx context.Context, client *http.Client, batch []
 	}
 	defer res.Body.Close()
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxGeoResponseBytes+1))
 	if err != nil {
 		log.Printf("io.ReadAll: %v", err)
+		return false
+	}
+	if len(body) > maxGeoResponseBytes {
+		log.Printf("ip-api response exceeds %d bytes (status %s), discarding", maxGeoResponseBytes, res.Status)
 		return false
 	}
 
@@ -115,16 +126,30 @@ func (m *Manager) lookupBatch(ctx context.Context, client *http.Client, batch []
 
 	log.Printf("Got %d geo locations", len(geos))
 
+	// Only apply results for addresses this batch asked about, so a forged
+	// or confused reply cannot rewrite the location of any other node.
+	requested := make(map[string]struct{}, len(batch))
+	for _, ip := range batch {
+		requested[ip] = struct{}{}
+	}
+
+	// Messages are collected and logged after the lock is released, so a slow
+	// log sink never stalls the crawler.
+	var notes []string
 	m.mtx.Lock()
 	for _, geo := range geos {
 		if geo.Status != "success" {
-			log.Printf("Skipping non-success geo, status: %s, query: %s", geo.Status, geo.Query)
+			notes = append(notes, fmt.Sprintf("Skipping non-success geo, status: %s, query: %s", geo.Status, geo.Query))
+			continue
+		}
+		if _, ok := requested[geo.Query]; !ok {
+			notes = append(notes, fmt.Sprintf("Received geo for unrequested address %s", geo.Query))
 			continue
 		}
 
 		node, ok := m.nodes[geo.Query]
 		if !ok {
-			log.Printf("Received geo for non-existing node %s", geo.Query)
+			notes = append(notes, fmt.Sprintf("Received geo for non-existing node %s", geo.Query))
 			continue
 		}
 		node.GeoData = &GeoData{
@@ -141,6 +166,10 @@ func (m *Manager) lookupBatch(ctx context.Context, client *http.Client, batch []
 		}
 	}
 	m.mtx.Unlock()
+
+	for _, note := range notes {
+		log.Print(note)
+	}
 
 	// Respect the rate limit advertised in the response headers.
 	remainingReqs, err := strconv.Atoi(res.Header.Get("X-Rl"))
