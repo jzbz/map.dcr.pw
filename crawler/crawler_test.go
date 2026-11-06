@@ -150,38 +150,50 @@ func TestPruneNodes(t *testing.T) {
 	old := now.Add(-pruneTimeout - time.Minute)
 	onion := "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion"
 
+	const (
+		fresh  = "4.2.2.1" // recently seen: kept
+		stale  = "4.2.2.2" // unseen past pruneTimeout: pruned
+		inGood = "4.2.2.3" // stale but in the good set: kept
+	)
+
 	m := &Manager{nodes: map[string]*Node{
-		"1.1.1.1": {IP: net.ParseIP("1.1.1.1"), LastSeen: now}, // recently seen
-		"2.2.2.2": {IP: net.ParseIP("2.2.2.2"), LastSeen: old}, // stale: pruned
-		"3.3.3.3": {IP: net.ParseIP("3.3.3.3"), LastSeen: old, good: true},
-		onion:     {Onion: onion, LastSeen: old}, // onion: never pruned
+		fresh:  {IP: net.ParseIP(fresh), LastSeen: now},
+		stale:  {IP: net.ParseIP(stale), LastSeen: old},
+		inGood: {IP: net.ParseIP(inGood), LastSeen: old, good: true},
+		onion:  {Onion: onion, LastSeen: old}, // onion: never pruned
 	}}
-	m.goodNodes = []string{"3.3.3.3"}
+	m.goodNodes = []string{inGood}
 
 	m.pruneNodes()
 
-	for _, key := range []string{"1.1.1.1", "3.3.3.3", onion} {
+	for _, key := range []string{fresh, inGood, onion} {
 		if _, ok := m.nodes[key]; !ok {
 			t.Errorf("%s was pruned, want kept", key)
 		}
 	}
-	if _, ok := m.nodes["2.2.2.2"]; ok {
-		t.Error("2.2.2.2 was kept, want pruned")
+	if _, ok := m.nodes[stale]; ok {
+		t.Errorf("%s was kept, want pruned", stale)
 	}
 }
 
 func TestAddAddressesRefreshesAndCaps(t *testing.T) {
+	const (
+		known   = "4.2.2.4" // already in the map
+		unknown = "4.2.2.5" // new to the map
+		overCap = "4.2.2.6" // offered once the map is full
+	)
+
 	m := &Manager{nodes: make(map[string]*Node)}
 	old := time.Now().Add(-time.Hour)
-	m.nodes["1.1.1.1"] = &Node{IP: net.ParseIP("1.1.1.1"), LastSeen: old}
+	m.nodes[known] = &Node{IP: net.ParseIP(known), LastSeen: old}
 
-	if added := m.AddAddresses([]net.IP{net.ParseIP("1.1.1.1"), net.ParseIP("2.2.2.2")}); added != 1 {
+	if added := m.AddAddresses([]net.IP{net.ParseIP(known), net.ParseIP(unknown)}); added != 1 {
 		t.Fatalf("added = %d, want 1", added)
 	}
-	if !m.nodes["1.1.1.1"].LastSeen.After(old) {
+	if !m.nodes[known].LastSeen.After(old) {
 		t.Error("re-advertised node's LastSeen was not refreshed")
 	}
-	if m.nodes["2.2.2.2"].LastSeen.IsZero() {
+	if m.nodes[unknown].LastSeen.IsZero() {
 		t.Error("new node has no LastSeen")
 	}
 
@@ -190,7 +202,7 @@ func TestAddAddressesRefreshesAndCaps(t *testing.T) {
 		key := "pad-" + strconv.Itoa(i)
 		m.nodes[key] = &Node{}
 	}
-	if added := m.AddAddresses([]net.IP{net.ParseIP("3.3.3.3")}); added != 0 {
+	if added := m.AddAddresses([]net.IP{net.ParseIP(overCap)}); added != 0 {
 		t.Errorf("added = %d at the cap, want 0", added)
 	}
 }
@@ -202,8 +214,8 @@ func TestDeserializePeersInvalidEntries(t *testing.T) {
 		want     []string // keys expected to survive
 	}{
 		{"top-level null", `null`, nil},
-		{"null value", `{"198.51.100.1": null, "8.8.8.8": {"IP": "8.8.8.8"}}`, []string{"8.8.8.8"}},
-		{"key not its address", `{"1.1.1.1": {"IP": "8.8.8.8"}, "8.8.4.4": {}}`, nil},
+		{"null value", `{"4.2.2.7": null, "4.2.2.8": {"IP": "4.2.2.8"}}`, []string{"4.2.2.8"}},
+		{"key not its address", `{"4.2.2.7": {"IP": "4.2.2.8"}, "4.2.2.9": {}}`, nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -231,7 +243,7 @@ func TestDeserializePeersInvalidEntries(t *testing.T) {
 				}
 			}
 			// The crawler must be able to use the result without panicking.
-			m.AddAddresses([]net.IP{net.ParseIP("9.9.9.9")})
+			m.AddAddresses([]net.IP{net.ParseIP("4.2.2.10")})
 		})
 	}
 }
