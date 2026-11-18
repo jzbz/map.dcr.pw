@@ -232,6 +232,8 @@ svg {
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border-right: 1px solid var(--border);
+  /* a short window scrolls the rail rather than cutting off its foot */
+  overflow-y: auto;
 }
 .brand {
   display: flex;
@@ -316,6 +318,13 @@ svg {
 }
 .nav-link-active svg {
   color: var(--accent);
+}
+/* the arrow on the Explorer and Docs links, which leave the site */
+.nav-link .nav-ext {
+  width: 13px;
+  height: 13px;
+  margin-left: auto;
+  color: var(--t4);
 }
 .status-card {
   margin-top: auto;
@@ -413,6 +422,9 @@ svg {
   min-height: 100vh;
   position: relative;
   z-index: 1;
+  /* a column, so the colophon sits at the foot of a short page */
+  display: flex;
+  flex-direction: column;
 }
 .topbar {
   position: sticky;
@@ -497,6 +509,69 @@ svg {
 .content {
   padding: 30px;
   max-width: 1320px;
+}
+
+/* ---------- Colophon (templates/footer.html), after docs.dcr.pw ---------- */
+.colophon {
+  margin-top: auto;
+  padding: 18px 0;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+}
+.colophon-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 32px;
+  max-width: 1320px;
+  padding: 0 30px;
+}
+/* the description wraps to keep the links alongside until the column narrows */
+.colophon-brand {
+  flex: 1 1 320px;
+}
+.colophon-logo {
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  vertical-align: middle;
+}
+.colophon-name {
+  margin-left: 6px;
+  font-size: 16px;
+  font-weight: 700;
+  vertical-align: middle;
+  color: var(--text);
+}
+.colophon-brand p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--t2);
+}
+.colophon-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin-left: auto;
+  font-size: 13px;
+}
+.colophon-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--t2);
+}
+.colophon-links a:hover,
+.colophon-links a:focus-visible {
+  color: var(--text);
+  text-decoration: underline;
+}
+.colophon-links svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
 }
 
 /* ---------- Summary (eyebrow + heading + stat tiles) ---------- */
@@ -1378,6 +1453,7 @@ svg {
     padding: 12px 16px;
     border-right: none;
     border-bottom: 1px solid var(--border);
+    overflow: visible;
   }
   .brand {
     padding: 0;
@@ -1405,6 +1481,9 @@ svg {
   }
   .content {
     padding: 20px 16px;
+  }
+  .colophon-inner {
+    padding: 0 16px;
   }
   .summary h1 {
     font-size: 26px;

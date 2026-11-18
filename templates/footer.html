@@ -1,6 +1,23 @@
 {{ define "footer" }}
 
             </main>
+
+            <!-- Colophon, after docs.dcr.pw: brand on the left, the sister sites on the right -->
+            <footer class="colophon">
+                <div class="colophon-inner">
+                    <div class="colophon-brand">
+                        <img class="colophon-logo" src="{{ asset "/public/images/dcr.svg" }}" alt="" width="24" height="24">
+                        <span class="colophon-name">{{ .AppName }}</span>
+                        <p>A live world map of the Decred network, kept current by a crawler that contacts every reachable public node.</p>
+                    </div>
+                    <nav class="colophon-links" aria-label="Elsewhere">
+                        <a href="https://dcr.pw/">dcr.pw<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                        <a href="https://docs.dcr.pw/">docs.dcr.pw<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                        <a href="https://data.dcr.pw/">data.dcr.pw<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                        <a href="https://jz.bz/">jz<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                    </nav>
+                </div>
+            </footer>
         </div>
 
     </body>
