@@ -1,11 +1,14 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/chaincfg/v3"
 	"github.com/jzbz/map.dcr.pw/crawler"
@@ -73,5 +76,60 @@ func TestRoutes(t *testing.T) {
 	}
 	if worldNodesCache.Load() == nil {
 		t.Error("world nodes response was not cached")
+	}
+}
+
+func TestNodeZeroTimestamps(t *testing.T) {
+	const (
+		neverReached = "4.2.2.20"
+		wasOnline    = "4.2.2.21"
+	)
+
+	dir := t.TempDir()
+	params := chaincfg.MainNetParams()
+	dataDir := filepath.Join(dir, params.Name)
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	seen := time.Date(2026, time.June, 15, 12, 30, 0, 0, time.UTC)
+	cache := fmt.Sprintf(
+		`{%q: {"IP": %q}, %q: {"IP": %q, "LastAttempt": %q, "LastSuccess": %q}}`,
+		neverReached, neverReached,
+		wasOnline, wasOnline,
+		seen.Format(time.RFC3339), seen.Format(time.RFC3339),
+	)
+	if err := os.WriteFile(filepath.Join(dataDir, "nodes.json"), []byte(cache), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := crawler.New(dir, params, nil, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	amgr = mgr
+	router := NewRouter(os.DirFS(".."), os.DirFS("../public"))
+
+	// A tracked node that has never completed a handshake must not display
+	// Go's zero time (year 0001).
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/node?ip="+neverReached, nil))
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "</html>") {
+		t.Fatalf("GET /node?ip=%s = %d, incomplete page", neverReached, rec.Code)
+	}
+	if strings.Contains(body, "01 Jan 0001") {
+		t.Errorf("never-online node rendered zero timestamp: found \"01 Jan 0001\" in body")
+	}
+	if !strings.Contains(body, "Never online") {
+		t.Errorf("never-online node missing \"Never online\" indicator")
+	}
+
+	// An offline node that was previously online still shows its formatted
+	// LastSuccess and LastAttempt timestamps.
+	rec2 := httptest.NewRecorder()
+	router.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/node?ip="+wasOnline, nil))
+	body2 := rec2.Body.String()
+	if rec2.Code != http.StatusOK || !strings.Contains(body2, "Last online 15 Jun 2026 12:30 UTC") {
+		t.Errorf("previously online node missing formatted LastSuccess timestamp")
 	}
 }

@@ -8,7 +8,11 @@
             <span class="badge-online">Online</span>
         {{ else }}
             <span class="badge-offline">Offline</span>
-            <span class="muted"><em>Last online {{ date .Node.LastSuccess }}</em></span>
+            {{ if .Node.LastSuccess.IsZero }}
+                <span class="muted"><em>Never online</em></span>
+            {{ else }}
+                <span class="muted"><em>Last online {{ date .Node.LastSuccess }}</em></span>
+            {{ end }}
         {{ end }}
     </div>
 
@@ -31,7 +35,7 @@
                         </tr>
                         <tr>
                             <th>Last updated</th>
-                            <td>{{ date .Node.LastAttempt }}</td>
+                            <td>{{ if .Node.LastAttempt.IsZero }}Never{{ else }}{{ date .Node.LastAttempt }}{{ end }}</td>
                         </tr>
                         <tr>
                             <th>User agent</th>
