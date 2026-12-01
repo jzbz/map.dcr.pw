@@ -1,14 +1,20 @@
 package crawler
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/decred/dcrd/chaincfg/v3"
+	"github.com/decred/dcrd/wire"
 )
 
 // newTestManager builds a Manager whose good set is the given nodes and
@@ -283,5 +289,205 @@ func TestDeserializePeersCapsAtMaxNodes(t *testing.T) {
 	}
 	if len(m.nodes) != maxNodes {
 		t.Fatalf("loaded %d nodes, want capped at %d", len(m.nodes), maxNodes)
+	}
+}
+
+func TestCheckNodesBoundedPasses(t *testing.T) {
+	const seed = "4.2.2.30"
+	var probes atomic.Int32
+	var nextOctet atomic.Int32
+	nextOctet.Store(1)
+
+	m := &Manager{
+		netParams: chaincfg.MainNetParams(),
+		nodes: map[string]*Node{
+			seed: {IP: net.ParseIP(seed)},
+		},
+	}
+	m.probeFunc = func(_ context.Context, tgt target) {
+		probes.Add(1)
+		m.Bad(tgt.key, "simulated", nil)
+		// Every probe adds a brand-new unprobed address; without a pass cap
+		// checkNodes would loop forever.
+		n := nextOctet.Add(1)
+		m.AddAddresses([]net.IP{net.IPv4(12, 0, 0, byte(n))})
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	m.checkNodes(ctx)
+
+	if ctx.Err() != nil {
+		t.Fatalf("checkNodes did not terminate before deadline: %v", ctx.Err())
+	}
+	// Pass 1 probes the seed (1), pass 2 probes the first discovered node (1),
+	// pass 3 probes the second discovered node (1), then stops at maxCrawlPasses.
+	if got := probes.Load(); got != maxCrawlPasses {
+		t.Fatalf("probes = %d, want %d", got, maxCrawlPasses)
+	}
+}
+
+func TestStaleTargetsFixedCutoff(t *testing.T) {
+	const addr = "4.2.2.31"
+	cutoff := time.Now().Add(-staleTimeout)
+	m := &Manager{
+		netParams: chaincfg.MainNetParams(),
+		nodes: map[string]*Node{
+			// Probed slightly after cutoff (even if >staleTimeout before a later
+			// time.Now()) must not be re-selected against the same cycle cutoff.
+			addr: {IP: net.ParseIP(addr), LastAttempt: cutoff.Add(time.Second)},
+		},
+	}
+	if got := m.staleTargets(cutoff); len(got) != 0 {
+		t.Fatalf("staleTargets returned %d targets, want 0", len(got))
+	}
+}
+
+func TestTestPeerEarlyDisconnect(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_ = conn.Close()
+	}()
+
+	const key = "4.2.2.32"
+	m := &Manager{
+		netParams: chaincfg.MainNetParams(),
+		nodes: map[string]*Node{
+			key: {IP: net.ParseIP(key), good: true},
+		},
+		goodNodes: []string{key},
+	}
+
+	start := time.Now()
+	m.testPeer(t.Context(), target{key: key, dialAddr: ln.Addr().String()})
+	elapsed := time.Since(start)
+
+	if elapsed >= 2*time.Second {
+		t.Fatalf("testPeer took %v on immediate disconnect, want <2s (not full %v timeout)", elapsed, nodeTimeout)
+	}
+	if _, good, ok := m.GetNode(key); !ok || good {
+		t.Errorf("node good = %v (ok=%v), want false (ok=true)", good, ok)
+	}
+}
+
+func TestTestPeerCapsAddrsPerProbe(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	params := chaincfg.MainNetParams()
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		// Complete Decred version/verack handshake.
+		inMsg, _, err := wire.ReadMessage(conn, wire.ProtocolVersion, params.Net)
+		if err != nil {
+			return
+		}
+		inVer, ok := inMsg.(*wire.MsgVersion)
+		if !ok {
+			return
+		}
+		pver := uint32(inVer.ProtocolVersion)
+		localAddr := wire.NewNetAddressIPPort(net.IPv4(127, 0, 0, 1), 9108, wire.SFNodeNetwork)
+		ver := wire.NewMsgVersion(localAddr, localAddr, 42, 0)
+		ver.ProtocolVersion = inVer.ProtocolVersion
+		if err := wire.WriteMessage(conn, ver, pver, params.Net); err != nil {
+			return
+		}
+		// Pipeline VerAck + 3 MsgAddr frames (700 routable IPs each = 2,100
+		// total) in a single TCP write to exercise the per-probe address cap.
+		var burst bytes.Buffer
+		if err := wire.WriteMessage(&burst, wire.NewMsgVerAck(), pver, params.Net); err != nil {
+			return
+		}
+		for frame := range 3 {
+			msg := wire.NewMsgAddr()
+			for i := range 700 {
+				ip := net.IPv4(13, byte(frame), byte(i>>8), byte(i&0xff))
+				_ = msg.AddAddress(wire.NewNetAddressIPPort(ip, 9108, wire.SFNodeNetwork))
+			}
+			if err := wire.WriteMessage(&burst, msg, pver, params.Net); err != nil {
+				return
+			}
+		}
+		if _, err := conn.Write(burst.Bytes()); err != nil {
+			return
+		}
+		// Keep the socket open until testPeer disconnects after reading.
+		var drain [64]byte
+		for {
+			if _, err := conn.Read(drain[:]); err != nil {
+				return
+			}
+		}
+	}()
+
+	const key = "4.2.2.33"
+	m := &Manager{
+		netParams: params,
+		nodes: map[string]*Node{
+			key: {IP: net.ParseIP(key)},
+		},
+	}
+
+	m.testPeer(t.Context(), target{key: key, dialAddr: ln.Addr().String()})
+	<-peerDone
+
+	m.mtx.RLock()
+	got := len(m.nodes) - 1 // exclude the probed node itself
+	m.mtx.RUnlock()
+
+	if got == 0 {
+		t.Fatal("expected peer addresses to be added, got 0")
+	}
+	if got > maxAddrsPerPeer {
+		t.Fatalf("single peer added %d addresses, want <= %d", got, maxAddrsPerPeer)
+	}
+}
+
+func TestAcceptPeerAddrsBudget(t *testing.T) {
+	m := &Manager{nodes: make(map[string]*Node)}
+	var budget atomic.Int32
+	budget.Store(maxAddrsPerPeer)
+
+	mkList := func(frame, count int) []*wire.NetAddress {
+		out := make([]*wire.NetAddress, count)
+		for i := range count {
+			ip := net.IPv4(14, byte(frame), byte(i>>8), byte(i&0xff))
+			out[i] = wire.NewNetAddressIPPort(ip, 9108, wire.SFNodeNetwork)
+		}
+		return out
+	}
+
+	if got := m.acceptPeerAddrs(&budget, mkList(0, 700)); got != 700 {
+		t.Fatalf("first frame added %d, want 700", got)
+	}
+	if got := m.acceptPeerAddrs(&budget, mkList(1, 700)); got != maxAddrsPerPeer-700 {
+		t.Fatalf("second frame added %d, want %d", got, maxAddrsPerPeer-700)
+	}
+	if got := m.acceptPeerAddrs(&budget, mkList(2, 700)); got != 0 {
+		t.Fatalf("third frame after budget exhausted added %d, want 0", got)
+	}
+	if len(m.nodes) != maxAddrsPerPeer {
+		t.Fatalf("total nodes = %d, want %d", len(m.nodes), maxAddrsPerPeer)
 	}
 }

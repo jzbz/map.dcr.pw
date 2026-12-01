@@ -42,6 +42,18 @@ const (
 	// a misbehaving or spoofed responder (the link is plain HTTP) from making
 	// the crawler buffer an unbounded body.
 	maxGeoResponseBytes = 1 << 20
+
+	// maxGeoLogBytes caps how much of a malformed ip-api response body is
+	// logged on JSON decode error.
+	maxGeoLogBytes = 256
+
+	// maxGeoRateLimitTTL bounds the X-Ttl sleep duration advertised by
+	// ip-api.com (whose free-tier window is 60 seconds) so a spoofed plain-HTTP
+	// header cannot stall the crawl loop indefinitely.
+	maxGeoRateLimitTTL = 60
+
+	headerGeoRateLimit    = "X-Rl"
+	headerGeoRateLimitTTL = "X-Ttl"
 )
 
 func (m *Manager) geoIP(ctx context.Context) {
@@ -52,13 +64,20 @@ func (m *Manager) geoIP(ctx context.Context) {
 
 	client := http.Client{
 		Timeout: time.Second * 10,
+		// Never follow redirects on the plain-HTTP geolocation request, so an
+		// on-path responder cannot redirect POSTs to loopback or metadata IPs.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	m.mtx.RLock()
-	toFind := make([]string, 0, len(m.nodes))
-	for ip, node := range m.nodes {
-		// Onion nodes have no IP to geolocate; skip them so their .onion host is
-		// never sent to the geo API (where it would just fail).
+	toFind := make([]string, 0, len(m.goodNodes))
+	for _, ip := range m.goodNodes {
+		node := m.nodes[ip]
+		// Only geolocate reachable clearnet nodes: onion nodes have no IP, and
+		// unreachable gossipped or historical seed IPs are never plotted on the
+		// map and would otherwise burn ip-api quota and stall crawl cycles.
 		if node.GeoData == nil && !node.IsOnion() {
 			toFind = append(toFind, ip)
 		}
@@ -90,7 +109,11 @@ func (m *Manager) lookupBatch(ctx context.Context, client *http.Client, batch []
 		return false
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ipapiurl, bytes.NewReader(reqData))
+	endpoint := m.geoURL
+	if endpoint == "" {
+		endpoint = ipapiurl
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqData))
 	if err != nil {
 		log.Printf("http.NewRequestWithContext error: %v", err)
 		return false
@@ -120,7 +143,8 @@ func (m *Manager) lookupBatch(ctx context.Context, client *http.Client, batch []
 			return sleep(ctx, 60*time.Second)
 		}
 
-		log.Printf("json.Unmarshal error: %v (status %s): %s", err, res.Status, body)
+		preview := body[:min(len(body), maxGeoLogBytes)]
+		log.Printf("json.Unmarshal error: %v (status %s): %q", err, res.Status, preview)
 		return false
 	}
 
@@ -172,23 +196,42 @@ func (m *Manager) lookupBatch(ctx context.Context, client *http.Client, batch []
 	}
 
 	// Respect the rate limit advertised in the response headers.
-	remainingReqs, err := strconv.Atoi(res.Header.Get("X-Rl"))
-	if err != nil {
-		log.Printf("ip-api response missing X-Rl header")
+	wait, rateLimited, ok := parseRateLimitWait(res.Header)
+	if !ok {
 		return false
 	}
-	if remainingReqs == 0 {
-		timeToWait, err := strconv.Atoi(res.Header.Get("X-Ttl"))
-		if err != nil {
-			log.Printf("ip-api response missing X-Ttl header")
-			return false
-		}
-
-		log.Printf("Hit ip-api rate limit. Waiting %d seconds", timeToWait+5)
-		return sleep(ctx, time.Duration(timeToWait+5)*time.Second)
+	if rateLimited {
+		log.Printf("Hit ip-api rate limit. Waiting %d seconds", int(wait/time.Second))
+		return sleep(ctx, wait)
 	}
 
 	return true
+}
+
+// parseRateLimitWait parses ip-api's X-Rl and X-Ttl rate-limit headers,
+// clamping out-of-range X-Ttl values to maxGeoRateLimitTTL so a spoofed
+// plain-HTTP response cannot stall the crawler indefinitely.
+func parseRateLimitWait(hdr http.Header) (wait time.Duration, rateLimited, ok bool) {
+	remainingReqs, err := strconv.Atoi(hdr.Get(headerGeoRateLimit))
+	if err != nil {
+		log.Printf("ip-api response missing %s header", headerGeoRateLimit)
+		return 0, false, false
+	}
+	if remainingReqs > 0 {
+		return 0, false, true
+	}
+
+	timeToWait, err := strconv.Atoi(hdr.Get(headerGeoRateLimitTTL))
+	if err != nil {
+		log.Printf("ip-api response missing %s header", headerGeoRateLimitTTL)
+		return 0, false, false
+	}
+	if timeToWait < 0 || timeToWait > maxGeoRateLimitTTL {
+		log.Printf("ip-api response has out-of-range X-Ttl %d, clamping to %d seconds", timeToWait, maxGeoRateLimitTTL)
+		timeToWait = maxGeoRateLimitTTL
+	}
+
+	return time.Duration(timeToWait+5) * time.Second, true, true
 }
 
 // sleep blocks for d or until ctx is cancelled. It returns false if ctx was

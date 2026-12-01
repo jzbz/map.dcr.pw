@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
 	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
@@ -18,17 +19,31 @@ const jsonContentType = "application/json; charset=utf-8"
 // themeCookieMaxAge is how long the theme preference persists (one year).
 const themeCookieMaxAge = 365 * 24 * 60 * 60
 
-// defaultTheme is used when the visitor has expressed no preference.
-const defaultTheme = "dark"
+const (
+	themeCookieName = "theme"
+	themeDark       = "dark"
+	themeLight      = "light"
+
+	// defaultTheme is used when the visitor has expressed no preference.
+	defaultTheme = themeDark
+)
+
+func validTheme(t string) bool {
+	return t == themeDark || t == themeLight
+}
+
+func isHTTPS(c *gin.Context) bool {
+	return c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+}
 
 func getTheme(c *gin.Context) string {
-	theme := c.Query("theme")
-	if theme != "" {
-		c.SetCookie("theme", theme, themeCookieMaxAge, "/", domain, false, false)
+	if theme := c.Query(themeCookieName); validTheme(theme) {
+		c.SetSameSite(http.SameSiteLaxMode)
+		c.SetCookie(themeCookieName, theme, themeCookieMaxAge, "/", domain, isHTTPS(c), true)
 		return theme
 	}
 
-	if theme, _ = c.Cookie("theme"); theme != "" {
+	if theme, err := c.Cookie(themeCookieName); err == nil && validTheme(theme) {
 		return theme
 	}
 

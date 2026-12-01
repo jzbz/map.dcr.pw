@@ -44,15 +44,21 @@ func TestIsRoutable(t *testing.T) {
 		{"::ffff:100.64.0.7", false}, // IPv4-mapped form is still matched
 
 		// Non-routable IPv6.
-		{"::", false},          // unspecified
-		{"::1", false},         // loopback
-		{"fe80::1", false},     // link-local
-		{"fc00::1", false},     // unique local (RFC4193)
-		{"2002::1", false},     // 6to4 (RFC3964)
-		{"2001::1", false},     // Teredo (RFC4380)
-		{"2001:10::1", false},  // ORCHID (RFC4843)
-		{"2001:db8::1", false}, // documentation (RFC3849)
-		{"ff02::1", false},     // multicast
+		{"::", false},                // unspecified
+		{"::1", false},               // loopback
+		{"fe80::1", false},           // link-local
+		{"fc00::1", false},           // unique local (RFC4193)
+		{"fec0::1", false},           // deprecated site-local (RFC3879)
+		{"100::1", false},            // discard-only (RFC6666)
+		{"64:ff9b::10.0.0.1", false}, // NAT64 well-known prefix (RFC6052)
+		{"64:ff9b:1::1", false},      // NAT64 local-use prefix (RFC8215)
+		{"64:ff9c::1", true},         // just above NAT64 prefixes
+		{"2002::1", false},           // 6to4 (RFC3964)
+		{"2001::1", false},           // Teredo (RFC4380)
+		{"2001:10::1", false},        // ORCHID (RFC4843)
+		{"2001:20::1", false},        // ORCHIDv2 (RFC7343)
+		{"2001:db8::1", false},       // documentation (RFC3849)
+		{"ff02::1", false},           // multicast
 	}
 
 	for _, tc := range tests {

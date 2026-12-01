@@ -64,6 +64,17 @@ const (
 	// cycle without bound. Pruning normally keeps the map far below this; the
 	// cap is a backstop against a flood between prunes.
 	maxNodes = 100_000
+
+	// maxCrawlPasses caps how many stale-target sweeps checkNodes runs in one
+	// crawl cycle. Pass 1 probes every node stale at cycle start; follow-up
+	// passes probe newly discovered addresses without letting continuous churn
+	// starve pruning, geolocation and snapshot publication.
+	maxCrawlPasses = 3
+
+	// maxAddrsPerPeer caps how many addresses a single peer probe may feed into
+	// AddAddresses, preventing one peer pipelining multiple addr messages from
+	// filling the node map before Disconnect takes effect.
+	maxAddrsPerPeer = wire.MaxAddrPerMsg
 )
 
 type Manager struct {
@@ -85,6 +96,10 @@ type Manager struct {
 	// rebuilt once per crawl cycle and published atomically. HTTP handlers read
 	// it without locking and without racing the crawler's writes to Node fields.
 	snap atomic.Pointer[snapshot]
+
+	// Optional test hooks; nil/empty in production.
+	probeFunc func(context.Context, target)
+	geoURL    string
 }
 
 // snapshot is what the web handlers serve between crawl cycles. Its Node
@@ -206,9 +221,30 @@ func (m *Manager) Start(ctx context.Context, shutdownWg *sync.WaitGroup) {
 	}()
 }
 
+// acceptPeerAddrs adds up to the remaining per-probe budget from list into m,
+// returning how many new addresses were stored.
+func (m *Manager) acceptPeerAddrs(budget *atomic.Int32, list []*wire.NetAddress) int {
+	rem := int(budget.Load())
+	if rem <= 0 || len(list) == 0 {
+		return 0
+	}
+	if len(list) > rem {
+		list = list[:rem]
+	}
+	budget.Add(-int32(len(list)))
+
+	n := make([]net.IP, 0, len(list))
+	for _, addr := range list {
+		n = append(n, addr.IP)
+	}
+	return m.AddAddresses(n)
+}
+
 func (m *Manager) testPeer(ctx context.Context, t target) {
 	onaddr := make(chan struct{}, 1)
 	verack := make(chan struct{}, 1)
+	var addrBudget atomic.Int32
+	addrBudget.Store(maxAddrsPerPeer)
 
 	config := peer.Config{
 		UserAgentName:    "decred-mapper",
@@ -218,22 +254,19 @@ func (m *Manager) testPeer(ctx context.Context, t target) {
 
 		Listeners: peer.MessageListeners{
 			OnAddr: func(p *peer.Peer, msg *wire.MsgAddr) {
-				n := make([]net.IP, 0, len(msg.AddrList))
-				for _, addr := range msg.AddrList {
-					n = append(n, addr.IP)
-				}
-				added := m.AddAddresses(n)
-				if added > 0 {
-					log.Printf("Received %v new addresses from peer %s",
-						added, p.Addr())
-				}
-
 				// Non-blocking: peers may send multiple addr messages, and a
 				// blocked send here would wedge the peer's message-handling
 				// goroutine forever once nothing is receiving.
-				select {
-				case onaddr <- struct{}{}:
-				default:
+				defer func() {
+					select {
+					case onaddr <- struct{}{}:
+					default:
+					}
+				}()
+
+				if added := m.acceptPeerAddrs(&addrBudget, msg.AddrList); added > 0 {
+					log.Printf("Received %v new addresses from peer %s",
+						added, p.Addr())
 				}
 			},
 			OnVerAck: func(_ *peer.Peer, _ *wire.MsgVerAck) {
@@ -272,7 +305,15 @@ func (m *Manager) testPeer(ctx context.Context, t target) {
 		return
 	}
 	p.AssociateConnection(conn)
-	defer p.Disconnect()
+	disconnected := make(chan struct{})
+	go func() {
+		p.WaitForDisconnect()
+		close(disconnected)
+	}()
+	defer func() {
+		p.Disconnect()
+		<-disconnected
+	}()
 
 	// Wait for the verack message.
 	select {
@@ -280,6 +321,15 @@ func (m *Manager) testPeer(ctx context.Context, t target) {
 		m.Good(t.key, p)
 		// Ask peer for some addresses.
 		p.QueueMessage(wire.NewMsgGetAddr(), nil)
+	case <-disconnected:
+		// If verack arrived right before disconnect, keep the peer good.
+		select {
+		case <-verack:
+			m.Good(t.key, p)
+		default:
+			m.Bad(t.key, "peer disconnected", nil)
+		}
+		return
 	case <-time.After(timeout):
 		m.Bad(t.key, "verack timeout", nil)
 		return
@@ -290,6 +340,7 @@ func (m *Manager) testPeer(ctx context.Context, t target) {
 
 	select {
 	case <-onaddr:
+	case <-disconnected:
 	case <-time.After(timeout):
 	case <-ctx.Done():
 	}
@@ -306,8 +357,18 @@ func (m *Manager) dial(ctx context.Context, t target, addr string) (net.Conn, er
 }
 
 func (m *Manager) checkNodes(ctx context.Context) {
-	for {
-		targets := m.staleTargets()
+	probe := m.probeFunc
+	if probe == nil {
+		probe = m.testPeer
+	}
+
+	// Fix the staleness cutoff once at cycle entry so nodes probed during this
+	// cycle are never re-queued if the pass runs longer than staleTimeout, and
+	// cap follow-up passes so continuous address discovery cannot starve
+	// pruning, geolocation and snapshot publication.
+	cutoff := time.Now().Add(-staleTimeout)
+	for range maxCrawlPasses {
+		targets := m.staleTargets(cutoff)
 		if len(targets) == 0 {
 			log.Println("No stale addresses")
 			return
@@ -338,7 +399,7 @@ func (m *Manager) checkNodes(ctx context.Context) {
 			go func(t target, sem chan struct{}) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				m.testPeer(ctx, t)
+				probe(ctx, t)
 			}(t, sem)
 		}
 		wg.Wait()
@@ -424,18 +485,16 @@ type target struct {
 	onion    bool   // reach via the SOCKS proxy rather than a direct dial
 }
 
-// staleTargets returns the nodes that need to be tested again, with the dial
-// information needed to reach each one. Onion nodes are skipped when no proxy is
-// configured, since they are unreachable without one.
-func (m *Manager) staleTargets() []target {
-	now := time.Now()
-
+// staleTargets returns the nodes whose LastAttempt is before cutoff, with the
+// dial information needed to reach each one. Onion nodes are skipped when no
+// proxy is configured, since they are unreachable without one.
+func (m *Manager) staleTargets(cutoff time.Time) []target {
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
 	targets := make([]target, 0, len(m.nodes))
 	for key, node := range m.nodes {
-		if now.Sub(node.LastAttempt) < staleTimeout {
+		if !node.LastAttempt.Before(cutoff) {
 			continue
 		}
 

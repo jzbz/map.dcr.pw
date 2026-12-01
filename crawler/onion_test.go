@@ -4,6 +4,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/chaincfg/v3"
 	"github.com/decred/go-socks/socks"
@@ -80,10 +81,12 @@ func TestAddOnionAddresses(t *testing.T) {
 func TestStaleTargetsOnion(t *testing.T) {
 	host := onionHost('a')
 
+	cutoff := time.Now().Add(-staleTimeout)
+
 	// Without a proxy, onion nodes are unreachable and must be skipped.
 	noProxy := &Manager{nodes: make(map[string]*Node), netParams: chaincfg.MainNetParams()}
 	noProxy.nodes[host] = &Node{Onion: host}
-	if got := noProxy.staleTargets(); len(got) != 0 {
+	if got := noProxy.staleTargets(cutoff); len(got) != 0 {
 		t.Fatalf("staleTargets without proxy = %d targets, want 0", len(got))
 	}
 
@@ -94,7 +97,7 @@ func TestStaleTargetsOnion(t *testing.T) {
 		netParams: chaincfg.MainNetParams(),
 		proxy:     &socks.Proxy{Addr: "127.0.0.1:9150"},
 	}
-	got := withProxy.staleTargets()
+	got := withProxy.staleTargets(cutoff)
 	if len(got) != 1 {
 		t.Fatalf("staleTargets with proxy = %d targets, want 1", len(got))
 	}

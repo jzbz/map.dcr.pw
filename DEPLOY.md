@@ -48,11 +48,10 @@ sudo ./map.dcr.pw/deploy.sh --domain map.example.com
 
 It installs Go and Caddy, builds the app, and starts it as a hardened systemd
 service behind Caddy with automatic HTTPS. The script is idempotent, so **running
-it again upgrades an existing install**: it force-syncs the checkout to the
-latest remote commit, rebuilds, and only swaps the new binary into place if the
-build succeeds — a broken build never takes down the running service. (The
-force-sync discards any local edits to tracked files in the checkout.) Useful
-flags:
+it again upgrades an existing install**: it clones the latest remote commit into
+a fresh root-owned scratch directory, rebuilds, and only swaps the new binary
+into place if the build succeeds — a broken build never takes down the running
+service. Useful flags:
 
 | Flag | Effect |
 | --- | --- |
@@ -71,9 +70,9 @@ the Caddyfile from them). For map.dcr.pw:
 sudo sh -c 'd=/root/map.dcr.pw; { [ -d "$d/.git" ] || git clone https://github.com/jzbz/map.dcr.pw "$d"; } && git -C "$d" pull --ff-only && "$d/deploy.sh" --domain map.dcr.pw'
 ```
 
-The clone is made on first use, and the script syncs `/opt/dcrmapper/app`
-itself. Never run the `deploy.sh` inside `/opt/dcrmapper/app` as root: the
-service account can write to it.
+The clone is made on first use; `deploy.sh` clones and builds from a fresh
+root-owned scratch directory on each run. Never run an old copy of `deploy.sh`
+inside `/opt/dcrmapper/app` as root: the service account can write to it.
 
 **Onion support is on by default.** The script builds [arti](https://gitlab.torproject.org/tpo/core/arti)
 and runs it as a local SOCKS proxy so the crawler can reach Tor v3 `.onion`
@@ -169,25 +168,23 @@ sudo useradd --system --create-home --home-dir /opt/dcrmapper --shell /usr/sbin/
 
 ## 5. Build the application
 
-Clone into the service user's directory and install the binary to
-`/usr/local/bin`:
+Clone into a root-owned directory and install the binary to `/usr/local/bin`:
 
 ```sh
-sudo git clone https://github.com/jzbz/map.dcr.pw /opt/dcrmapper/app
-# -C instead of cd: /opt/dcrmapper may not be readable by your own user.
-sudo /usr/local/go/bin/go build -C /opt/dcrmapper/app -o /usr/local/bin/dcrmapper .
-sudo chown -R dcrmapper:dcrmapper /opt/dcrmapper
+sudo git clone https://github.com/jzbz/map.dcr.pw /root/map.dcr.pw
+sudo env GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 \
+  /usr/local/go/bin/go build -C /root/map.dcr.pw -mod=readonly -buildvcs=false -o /usr/local/bin/dcrmapper .
 ```
 
-The binary stays out of the checkout on purpose: once the checkout belongs to
-the service user, a root build that wrote into it could be redirected by that
-account (a symlink at the output path, for one) to overwrite any file on the
-host.
+Both the source checkout and the binary stay root-owned and outside
+`/opt/dcrmapper` on purpose: the service user owns `/opt/dcrmapper` for its
+node cache, so building from a checkout under it would let a compromised
+service account persist code across upgrades via untracked `.go` files or a
+tampered `.git/config`.
 
 The templates and static assets are **embedded into the binary** at build time
 (`go:embed`), so the compiled `dcrmapper` is self-contained and can run from any
-working directory. (The systemd unit below still sets `WorkingDirectory`, which
-is harmless.)
+working directory.
 
 The UI uses a single hand-authored stylesheet (`public/css/app.css`) — no CSS
 framework and **no build step of any kind** beyond `go build`. The whole deploy
@@ -288,7 +285,7 @@ Wants=arti.service
 [Service]
 User=dcrmapper
 Group=dcrmapper
-WorkingDirectory=/opt/dcrmapper/app
+WorkingDirectory=/opt/dcrmapper
 ExecStart=/usr/local/bin/dcrmapper -listen 127.0.0.1:8111 -domain map.example.com -proxy 127.0.0.1:9150
 Restart=on-failure
 RestartSec=5
@@ -377,23 +374,20 @@ With `deploy.sh`, run the update one-liner from the
 hand:
 
 ```sh
-# Root builds from a checkout the service user owns, so: the output goes to
-# /usr/local/bin, never into the checkout; CGO_ENABLED=0, GOWORK=off,
-# -mod=readonly and GOTOOLCHAIN=local keep anything planted in or above the
-# checkout from running as root; and -buildvcs=false skips the VCS stamp, which
-# would fail git's "dubious ownership" check. Chained so a failed step leaves
-# the running binary alone.
-sudo -u dcrmapper git -C /opt/dcrmapper/app pull \
-  && sudo env GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 /usr/local/go/bin/go build -C /opt/dcrmapper/app -mod=readonly -buildvcs=false -o /usr/local/bin/dcrmapper.new . \
+# Pull and build from a root-owned checkout, never from a directory owned by
+# dcrmapper. Chained so a failed step leaves the running binary alone.
+sudo git -C /root/map.dcr.pw pull --ff-only \
+  && sudo env GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 /usr/local/go/bin/go build -C /root/map.dcr.pw -mod=readonly -buildvcs=false -o /usr/local/bin/dcrmapper.new . \
   && sudo mv -f /usr/local/bin/dcrmapper.new /usr/local/bin/dcrmapper \
   && sudo systemctl restart dcrmapper
 ```
 
 Installs from before the binary moved to `/usr/local/bin` still have
 `ExecStart=/opt/dcrmapper/app/dcrmapper` in their unit: point it at
-`/usr/local/bin/dcrmapper`, `sudo systemctl daemon-reload`, and delete the old
-binary with `sudo -u dcrmapper rm -f /opt/dcrmapper/app/dcrmapper`. `deploy.sh`
-does all of this itself.
+`/usr/local/bin/dcrmapper` (and `WorkingDirectory=/opt/dcrmapper`),
+`sudo systemctl daemon-reload`, and delete the old binary with
+`sudo -u dcrmapper rm -f /opt/dcrmapper/app/dcrmapper`. `deploy.sh` does all of
+this itself.
 
 The node cache in `/opt/dcrmapper/.dcrmapper/` persists across restarts, so the
 map repopulates almost instantly after an update. arti is independent and keeps

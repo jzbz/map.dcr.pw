@@ -23,11 +23,16 @@ var unroutableNets = []net.IPNet{
 	ipNet("240.0.0.0", 4, 32),     // reserved, including broadcast (RFC 1112)
 
 	// IPv6.
-	ipNet("2001::", 32, 128),     // Teredo tunneling (RFC 4380)
-	ipNet("2001:10::", 28, 128),  // ORCHID (RFC 4843)
-	ipNet("2001:db8::", 32, 128), // documentation (RFC 3849)
-	ipNet("2002::", 16, 128),     // 6to4 (RFC 3964)
-	ipNet("fc00::", 7, 128),      // unique local (RFC 4193)
+	ipNet("100::", 64, 128),       // discard-only (RFC 6666)
+	ipNet("64:ff9b::", 96, 128),   // NAT64 well-known prefix (RFC 6052)
+	ipNet("64:ff9b:1::", 48, 128), // NAT64 local-use prefix (RFC 8215)
+	ipNet("2001::", 32, 128),      // Teredo tunneling (RFC 4380)
+	ipNet("2001:10::", 28, 128),   // ORCHID (RFC 4843)
+	ipNet("2001:20::", 28, 128),   // ORCHIDv2 (RFC 7343)
+	ipNet("2001:db8::", 32, 128),  // documentation (RFC 3849)
+	ipNet("2002::", 16, 128),      // 6to4 (RFC 3964)
+	ipNet("fc00::", 7, 128),       // unique local (RFC 4193)
+	ipNet("fec0::", 10, 128),      // deprecated site-local (RFC 3879)
 }
 
 // ipNet returns a net.IPNet struct given the passed IP address string, number

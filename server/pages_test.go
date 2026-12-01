@@ -11,8 +11,15 @@ import (
 	"time"
 
 	"github.com/decred/dcrd/chaincfg/v3"
+	"github.com/gin-gonic/gin"
 	"github.com/jzbz/map.dcr.pw/crawler"
 )
+
+func newTestRouter(mgr *crawler.Manager) *gin.Engine {
+	amgr = mgr
+	worldNodesCache.Store(nil)
+	return NewRouter(os.DirFS(".."), os.DirFS("../public"))
+}
 
 func TestSameSnapshot(t *testing.T) {
 	a := []*crawler.Node{{}, {}}
@@ -39,10 +46,7 @@ func TestRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	amgr = mgr
-	worldNodesCache.Store(nil)
-
-	router := NewRouter(os.DirFS(".."), os.DirFS("../public"))
+	router := newTestRouter(mgr)
 	get := func(path string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
@@ -106,15 +110,14 @@ func TestNodeZeroTimestamps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	amgr = mgr
-	router := NewRouter(os.DirFS(".."), os.DirFS("../public"))
+	router := newTestRouter(mgr)
 
 	// A tracked node that has never completed a handshake must not display
 	// Go's zero time (year 0001).
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/node?ip="+neverReached, nil))
 	body := rec.Body.String()
-	if rec.Code != http.StatusOK || !strings.Contains(body, "</html>") {
+	if rec.Code != http.StatusOK || !strings.Contains(body, "</main>") {
 		t.Fatalf("GET /node?ip=%s = %d, incomplete page", neverReached, rec.Code)
 	}
 	if strings.Contains(body, "01 Jan 0001") {
@@ -131,5 +134,58 @@ func TestNodeZeroTimestamps(t *testing.T) {
 	body2 := rec2.Body.String()
 	if rec2.Code != http.StatusOK || !strings.Contains(body2, "Last online 15 Jun 2026 12:30 UTC") {
 		t.Errorf("previously online node missing formatted LastSuccess timestamp")
+	}
+}
+
+func TestThemeValidation(t *testing.T) {
+	mgr, err := crawler.New(t.TempDir(), chaincfg.MainNetParams(), nil, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain = "map.example.com"
+	router := newTestRouter(mgr)
+
+	// Unrecognised theme query must neither set a cookie nor inject a CSS class.
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/?theme=glow", nil))
+	if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+		t.Errorf("invalid theme query set cookies: %+v", cookies)
+	}
+	if !strings.Contains(rec.Body.String(), `<html lang="en" class="dark">`) {
+		t.Errorf("invalid theme query did not fall back to dark class")
+	}
+
+	// Unrecognised theme cookie must also fall back to dark.
+	reqBadCookie := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqBadCookie.AddCookie(&http.Cookie{Name: themeCookieName, Value: "glow"})
+	recBadCookie := httptest.NewRecorder()
+	router.ServeHTTP(recBadCookie, reqBadCookie)
+	if !strings.Contains(recBadCookie.Body.String(), `<html lang="en" class="dark">`) {
+		t.Errorf("invalid theme cookie did not fall back to dark class")
+	}
+
+	// Valid theme over HTTPS proxy sets HttpOnly, SameSite=Lax, and Secure.
+	reqHTTPS := httptest.NewRequest(http.MethodGet, "/?theme=light", nil)
+	reqHTTPS.Header.Set("X-Forwarded-Proto", "https")
+	recHTTPS := httptest.NewRecorder()
+	router.ServeHTTP(recHTTPS, reqHTTPS)
+	if !strings.Contains(recHTTPS.Body.String(), `<html lang="en" class="light">`) {
+		t.Errorf("valid theme=light did not render light class")
+	}
+	cookies := recHTTPS.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("got %d cookies, want 1", len(cookies))
+	}
+	ck := cookies[0]
+	if ck.Name != themeCookieName || ck.Value != themeLight || !ck.HttpOnly || !ck.Secure || ck.SameSite != http.SameSiteLaxMode {
+		t.Errorf("unexpected cookie attributes: %+v", ck)
+	}
+
+	// Valid theme over plain HTTP omits Secure while keeping HttpOnly and SameSite=Lax.
+	recHTTP := httptest.NewRecorder()
+	router.ServeHTTP(recHTTP, httptest.NewRequest(http.MethodGet, "/?theme=dark", nil))
+	cookiesHTTP := recHTTP.Result().Cookies()
+	if len(cookiesHTTP) != 1 || cookiesHTTP[0].Secure || !cookiesHTTP[0].HttpOnly || cookiesHTTP[0].SameSite != http.SameSiteLaxMode {
+		t.Errorf("unexpected plain-HTTP cookie: %+v", cookiesHTTP)
 	}
 }

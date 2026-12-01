@@ -12,10 +12,9 @@
 #   sudo ./deploy.sh --http                 # no domain: serve plain HTTP on :80
 #
 # Update map.dcr.pw: run the latest deploy.sh from a root-owned clone (made on
-# first use; the script syncs /opt/dcrmapper/app itself) with the flags of the
-# original install, since it rewrites the systemd units and the Caddyfile from
-# them. Never run the copy in /opt/dcrmapper/app as root: the service account
-# can write to it.
+# first use) with the flags of the original install, since it rewrites the
+# systemd units and the Caddyfile from them. Each run clones and builds in a
+# fresh root-owned scratch directory, never from a service-user checkout.
 #   sudo sh -c 'd=/root/map.dcr.pw; { [ -d "$d/.git" ] || git clone https://github.com/jzbz/map.dcr.pw "$d"; } && git -C "$d" pull --ff-only && "$d/deploy.sh" --domain map.dcr.pw'
 #
 # Options:
@@ -46,8 +45,8 @@ GO_SHA256_ARM64="a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f4
 REPO_URL="https://github.com/jzbz/map.dcr.pw"
 SERVICE_USER="dcrmapper"
 APP_HOME="/opt/dcrmapper"
-APP_DIR="${APP_HOME}/app"
-# The binary lives outside the service account's checkout; see step 7.
+# The binary is built in a root-owned scratch directory and installed outside
+# the service account's home; see step 7.
 BIN="/usr/local/bin/dcrmapper"
 LISTEN="127.0.0.1:8111"
 DOMAIN=""
@@ -313,40 +312,30 @@ fi
 
 # ---- 7. Fetch & build -----------------------------------------------------
 
-if [[ -d "${APP_DIR}/.git" ]]; then
+if [[ -x "$BIN" ]]; then
   ACTION="upgrade"
-  log "Updating existing checkout (force-syncing to remote; local edits to tracked files are discarded)"
-  sudo -u "$SERVICE_USER" git -C "$APP_DIR" fetch --depth 1 origin
-  sudo -u "$SERVICE_USER" git -C "$APP_DIR" reset --hard '@{u}'
 else
   ACTION="install"
-  log "Cloning ${REPO_URL}"
-  git clone --depth 1 "$REPO_URL" "$APP_DIR"
-  chown -R "${SERVICE_USER}:${SERVICE_USER}" "$APP_HOME"
 fi
 
-# The checkout belongs to the service account, so root never writes into it: the
-# build goes to a root-owned scratch directory and the binary to $BIN. Building
-# into the checkout would let a compromised service account plant a symlink at
-# the output path (the Go linker follows it) or swap the directory for one,
-# aiming root's write at any file on the host. Nor does root execute anything
-# from the checkout while building: CGO_ENABLED=0 keeps cgo's C toolchain out,
-# GOWORK=off ignores a go.work planted above the module, -mod=readonly ignores a
-# planted vendor/, and GOTOOLCHAIN=local stops go.mod from fetching a toolchain.
-#
-# The new binary is installed next to the live one as ${BIN}.new and swapped in
-# atomically in the next step, *after* a successful build — so a broken build
-# can never take down a running service, and the swap has no partial-file window
-# (rename(2) on the same filesystem is atomic).
-#
-# -buildvcs=false: the build runs as root while the checkout is owned by the
-# service user, so Go's VCS stamping would invoke git in a repo git considers
-# "dubiously owned" and fail. We don't need the revision stamped into the binary.
-log "Building dcrmapper"
+# Clone and build inside a fresh root-owned scratch directory rather than a
+# checkout under $APP_HOME. The service account owns $APP_HOME (where its node
+# cache lives), so building from a checkout it can write to would let a
+# compromised service account persist code across upgrades via untracked .go
+# files or a tampered .git/config. CGO_ENABLED=0, GOWORK=off, -mod=readonly and
+# GOTOOLCHAIN=local keep the build self-contained, and the binary is staged next
+# to $BIN as ${BIN}.new and swapped in atomically only after the build succeeds
+# — so a broken build can never take down a running service, and the swap has no
+# partial-file window (rename(2) on the same filesystem is atomic).
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
-( cd "$APP_DIR" && GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 \
-    "$GO" build -mod=readonly -buildvcs=false -o "${BUILD_DIR}/dcrmapper" . )
+
+log "Cloning ${REPO_URL}"
+git clone --depth 1 "$REPO_URL" "${BUILD_DIR}/src"
+
+log "Building dcrmapper"
+GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 \
+  "$GO" build -C "${BUILD_DIR}/src" -mod=readonly -buildvcs=false -o "${BUILD_DIR}/dcrmapper" .
 install -m 0755 "${BUILD_DIR}/dcrmapper" "${BIN}.new"
 ok "Build succeeded"
 
@@ -376,7 +365,7 @@ ${ARTI_UNIT_DEPS}
 [Service]
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
-WorkingDirectory=${APP_DIR}
+WorkingDirectory=${APP_HOME}
 ExecStart=${EXEC}
 Restart=on-failure
 RestartSec=5
@@ -402,9 +391,11 @@ systemctl enable dcrmapper >/dev/null 2>&1 || true
 systemctl restart dcrmapper
 ok "dcrmapper service running (network: ${NETWORK})"
 
-# Installs made before the binary moved to $BIN left it in the checkout. Removed
-# as the service account, so root still writes nothing there.
-sudo -u "$SERVICE_USER" rm -f "${APP_DIR}/dcrmapper" "${APP_DIR}/dcrmapper.new"
+# Installs made before the binary moved to $BIN left it in ${APP_HOME}/app.
+# Removed as the service account, so root still writes nothing there.
+if [[ -d "${APP_HOME}/app" ]]; then
+  sudo -u "$SERVICE_USER" rm -f "${APP_HOME}/app/dcrmapper" "${APP_HOME}/app/dcrmapper.new"
+fi
 
 # ---- 9. Caddy reverse proxy ----------------------------------------------
 
