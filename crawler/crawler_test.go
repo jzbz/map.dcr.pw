@@ -1,10 +1,12 @@
 package crawler
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -208,6 +210,9 @@ func TestAddAddressesRefreshesAndCaps(t *testing.T) {
 }
 
 func TestDeserializePeersInvalidEntries(t *testing.T) {
+	validOnion := onionHost('c')
+	upperOnion := strings.ToUpper(onionHost('d'))
+
 	tests := []struct {
 		name     string
 		contents string
@@ -216,6 +221,12 @@ func TestDeserializePeersInvalidEntries(t *testing.T) {
 		{"top-level null", `null`, nil},
 		{"null value", `{"4.2.2.7": null, "4.2.2.8": {"IP": "4.2.2.8"}}`, []string{"4.2.2.8"}},
 		{"key not its address", `{"4.2.2.7": {"IP": "4.2.2.8"}, "4.2.2.9": {}}`, nil},
+		{"nil IP with literal <nil> key", `{"<nil>": {}}`, nil},
+		{"unroutable loopback and CGNAT IPs", `{"127.0.0.1": {"IP": "127.0.0.1"}, "100.64.0.9": {"IP": "100.64.0.9"}}`, nil},
+		{"invalid non-onion hostname", `{"evil.example": {"Onion": "evil.example"}}`, nil},
+		{"non-canonical uppercase onion", fmt.Sprintf(`{%q: {"Onion": %q}}`, upperOnion, upperOnion), nil},
+		{"dual IP and onion node", fmt.Sprintf(`{%q: {"IP": "4.2.2.11", "Onion": %q}}`, validOnion, validOnion), nil},
+		{"valid onion survives", fmt.Sprintf(`{%q: {"Onion": %q}}`, validOnion, validOnion), []string{validOnion}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -245,5 +256,32 @@ func TestDeserializePeersInvalidEntries(t *testing.T) {
 			// The crawler must be able to use the result without panicking.
 			m.AddAddresses([]net.IP{net.ParseIP("4.2.2.10")})
 		})
+	}
+}
+
+func TestDeserializePeersCapsAtMaxNodes(t *testing.T) {
+	var b strings.Builder
+	b.WriteByte('{')
+	const total = maxNodes + 5
+	for i := range total {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		// Generate distinct routable IPv4 addresses in 11.x.y.z.
+		ip := fmt.Sprintf("11.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		fmt.Fprintf(&b, "%q:{\"IP\":%q}", ip, ip)
+	}
+	b.WriteByte('}')
+
+	path := filepath.Join(t.TempDir(), peersFilename)
+	if err := os.WriteFile(path, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{nodes: make(map[string]*Node), peersFile: path}
+	if err := m.deserializePeers(); err != nil {
+		t.Fatalf("deserializePeers: %v", err)
+	}
+	if len(m.nodes) != maxNodes {
+		t.Fatalf("loaded %d nodes, want capped at %d", len(m.nodes), maxNodes)
 	}
 }

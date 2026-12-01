@@ -746,6 +746,21 @@ func (m *Manager) PageOfNodes(first, last int) (int, []*Node) {
 	return count, good[first:last]
 }
 
+// validPersistedNode reports whether a node decoded from nodes.json matches its
+// map key and satisfies the same clearnet and onion invariants enforced on live
+// inserts.
+func validPersistedNode(key string, node *Node) bool {
+	if node == nil || node.Address() != key {
+		return false
+	}
+	if node.IsOnion() {
+		// A node is either onion or clearnet, never both, and onion keys are
+		// stored lowercased.
+		return len(node.IP) == 0 && node.Onion == strings.ToLower(node.Onion) && isOnionV3(node.Onion)
+	}
+	return isRoutable(node.IP)
+}
+
 func (m *Manager) deserializePeers() error {
 	filePath := m.peersFile
 	_, err := os.Stat(filePath)
@@ -766,16 +781,18 @@ func (m *Manager) deserializePeers() error {
 	}
 
 	// Valid JSON can still hold entries the rest of the Manager cannot use: a
-	// top-level null decodes to a nil map, a null value to a nil *Node, and an
-	// entry whose key is not its own address would never be found again.
-	// Drop those rather than panic on them later.
+	// top-level null decodes to a nil map, a null value to a nil *Node, an
+	// entry whose key is not its own address would never be found again, and a
+	// legacy or corrupt cache may hold unroutable IPs, invalid onion hosts, or
+	// more than maxNodes entries. Drop those rather than panic or dial them
+	// later.
 	if nodes == nil {
 		nodes = make(map[string]*Node)
 	}
 	now := time.Now()
 	var dropped int
 	for key, node := range nodes {
-		if node == nil || node.Address() != key {
+		if !validPersistedNode(key, node) {
 			delete(nodes, key)
 			dropped++
 			continue
@@ -785,6 +802,13 @@ func (m *Manager) deserializePeers() error {
 		if node.LastSeen.IsZero() {
 			node.LastSeen = now
 		}
+	}
+	for key := range nodes {
+		if len(nodes) <= maxNodes {
+			break
+		}
+		delete(nodes, key)
+		dropped++
 	}
 	if dropped > 0 {
 		log.Printf("Dropped %d invalid entries from %s", dropped, filePath)
